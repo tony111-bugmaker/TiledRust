@@ -148,8 +148,9 @@ class BuildTileImageTest(unittest.TestCase):
         p.scale(1.0, 1.0)
         p.translate(0, 0)
         for o in objs:
+            # 缓存块只烘焙内容；标签由 paint() 覆盖层统一绘制。
             oli._paint_object_pure(p, o, doc, is_selected=False,
-                                   show_label=True, no_border=True)
+                                   show_label=False, no_border=True)
         p.end()
         self.assertEqual(_diff(got, ref), 0)
 

@@ -79,6 +79,11 @@ rwmap/
 config/       版本配置与单位名表
 docs/         功能对照、自动映射规则、主题、速查表
 examples/     验证截图与演示脚本
+mobile/       手机版源码（Capacitor + Android SAF），src/ 为前端核心
+logo/         软件 logo 生成脚本与各尺寸图片
+tools/        辅助脚本与 Inno Setup 简体中文语言包
+发行版/        Windows 安装包（当前 v1.0.4）
+制作安装包.iss / 铁锈地图编辑器_发行版.spec / 打包发行版.bat
 ```
 
 ## 文档
@@ -88,6 +93,50 @@ examples/     验证截图与演示脚本
 - [双色暗色主题.md](docs/双色暗色主题.md)
 - [软件UI色卡.md](docs/软件UI色卡.md)
 - [铁锈地图_属性与指令速查.md](docs/铁锈地图_属性与指令速查.md)
+- [LOCAL_SERVICE_API.md](config/LOCAL_SERVICE_API.md) — 本地 AI 控制服务完整 API
+
+## 连接 AI（本地控制服务）
+
+软件内置一个 HTTP 服务，让 AI 实时读写**正在运行**的地图编辑器。只绑定 `127.0.0.1`，所有编辑操作进撤销栈、可 Ctrl+Z 撤回。无需第三方依赖。
+
+**1. 启动服务**
+
+菜单「设置 → 本地 AI 控制服务」打勾（默认开启）。首次启动会自动生成令牌到 `config/local_service_token.txt`。状态栏会显示地址。
+
+**2. 取令牌**
+
+```
+config/local_service_token.txt    # 一行 32 位十六进制串
+```
+
+**3. 连通测试**
+
+```bash
+curl http://127.0.0.1:8765/ping
+curl -H "X-Auth-Token: $(cat config/local_service_token.txt)" http://127.0.0.1:8765/help
+```
+
+**4. 给 AI 的地址与调用方式**
+
+```
+地址：http://127.0.0.1:8765
+鉴权：所有请求带 header  X-Auth-Token: <令牌>
+查能力：GET /help          （返回全部 action 及参数）
+看地图：GET /summary       （尺寸/图层/对象/触发器/图集）
+改地图：POST /action       {"action":"draw_cells","layer":"Ground","cells":[[2,3,5]]}
+批量改：POST /summary/import  {"ops":[{"action":"...",参数...}, ...]}
+看画面：GET /screen        （base64 PNG）
+```
+
+典型流程：AI 先 `GET /summary` + `GET /triggers` + `GET /cells` 了解地图 → 生成 `ops` → `POST /summary/import` 一次导入 → `GET /screen` 目视确认 → 不满意 `POST /action {"action":"undo"}`。
+
+**5. 配置项**（`config/app_config.json` 顶层 `local_service`）
+
+```json
+{"enabled": true, "host": "127.0.0.1", "port": 8765}
+```
+
+⚠️ 令牌等同于本机编辑器控制权，**不要外传 / 不要提交到仓库**（`config/local_service_token.txt` 已在 `.gitignore`）。改端口或关服务后需重启软件。完整端点、参数与实现位置见 [config/LOCAL_SERVICE_API.md](config/LOCAL_SERVICE_API.md)。
 
 ## 测试
 

@@ -1213,3 +1213,32 @@ firstgid 避让、内存还原、移动/删除/缩放重投影、多图 gid 不�
 数据来自本机 23 张有效 TMX 实测 + 官方 `custom_maps_readme.txt` / Wiki / 社区教程，
 `team=-2`、`-1`、`none` 等未证实语义仍按「只读保真、不写入推测值」处理。
 
+## 连接 AI：本地控制服务（2026-11-28 补文档）
+
+软件内置 `127.0.0.1:8765` 的 HTTP 服务，让外部 AI 实时读写运行中的地图。零依赖（标准库
+`ThreadingHTTPServer`）、仅本机、所有请求（除 `/ping`）需 `X-Auth-Token`。所有编辑走
+`QUndoCommand`，进撤销栈可 Ctrl+Z。
+
+**接入步骤**
+
+1. 菜单「设置 → 本地 AI 控制服务」打勾（默认开启）；首次启动生成令牌到
+   `config/local_service_token.txt`（32 位十六进制串，已在 `.gitignore`）。
+2. 连通测试：`curl http://127.0.0.1:8765/ping`。
+3. 把地址 `http://127.0.0.1:8765`、令牌和 `GET /help` 的能力清单交给 AI。
+4. AI 分析 `GET /summary` / `/triggers` / `/cells`，生成 `ops`，`POST /summary/import`
+   一次导入，`GET /screen` 目视确认，不满意就 `undo`。
+
+线程安全：HTTP 线程不碰 Qt 对象，通过 `request_received` 信号（QueuedConnection）
+投递到 GUI 线程执行，结果用 `queue.Queue` + `Event` 同步回传。实现位置：
+
+- `rwmap/app/local_service.py` — HTTP 服务、鉴权、线程桥、配置
+- `rwmap/app/local_service_actions.py` — GUI 线程动作分发（进撤销栈）
+- `rwmap/app/main_window.py` — 挂载点 / 菜单开关 / closeEvent
+- `config/LOCAL_SERVICE_API.md` — 完整端点与参数
+- 测试：`rwmap/tests/test_local_service.py`
+
+⚠️ 令牌等同本机编辑器控制权，不要外传或提交到仓库。改端口/开关后需重启软件生效。
+
+**约定**：以后每次同步到 GitHub 开源版时，同步更新这两个 README（`README.md` /
+`README-开发日志.md`），把当轮改动与接入说明写进去，避免发布版文档落后于源码。
+

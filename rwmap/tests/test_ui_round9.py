@@ -57,6 +57,12 @@ class Round9UiTest(unittest.TestCase):
     def setUp(self):
         w = self.w
         w._open(self.sample)
+        # 严格层隔离（2026-11-29）：对象绘制只能落在当前活动对象层；
+        # 示例地图默认打开在 Ground 瓦片层，先选中对象层再测对象绘制。
+        obj_layer = next((l for l in w.state.doc.layers
+                          if isinstance(l, ObjectLayer)), None)
+        if obj_layer is not None:
+            w._on_layer_selected(obj_layer)
         w.state.undo_stack.clear()
         w.scene.set_selected_object(None)
         w._set_object_tool("brush")

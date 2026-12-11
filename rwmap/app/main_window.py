@@ -86,7 +86,7 @@ QTabBar::scroller {{ width: 16px; }}
 
 
 class MainWindow(LocalServiceActionsMixin, QMainWindow):
-    def __init__(self, auto_open: bool = True):
+    def __init__(self, auto_open: bool = True, initial_map: Path | None = None):
         super().__init__()
         # 双色暗色主题：菜单栏 / 状态栏 / 分隔条等原生部件不吃各面板自己的
         # 样式表，必须挂在 QApplication 上统一接管（放在这里是为了让
@@ -143,6 +143,13 @@ class MainWindow(LocalServiceActionsMixin, QMainWindow):
         self._sel_rect = None
         self._tile_selection = None
         self._tile_clipboard = None
+        # ---- 填充区域 hover 预览：延迟计算 + 内容版本缓存 ----
+        self._fill_preview_timer = QTimer(self)
+        self._fill_preview_timer.setSingleShot(True)
+        self._fill_preview_timer.timeout.connect(self._commit_fill_preview)
+        self._fill_preview_pending = None
+        self._fill_preview_epoch = 0
+        self._fill_preview_key = None
         # ---- 对象复制粘贴：副本吸附鼠标，左键放置 ----
         self._paste_clones: list = []   # 模板对象（坐标已减掉锚点）
         self._paste_meta: dict = {}     # is_group / group_name / layers
@@ -283,7 +290,10 @@ class MainWindow(LocalServiceActionsMixin, QMainWindow):
         # DefaultContextMenu，右键拖动结束会弹一个空白小菜单（一闪而过）。
         # 这里在装配完成后一次性关掉，新增面板/视图无需各自记得处理。
         self._suppress_empty_context_menus()
-        if auto_open:
+        if initial_map is not None:
+            # 双击 .tmx 文件关联：打开命令行传入的地图，而不是默认示例
+            QTimer.singleShot(120, lambda: self._open_async(initial_map))
+        elif auto_open:
             QTimer.singleShot(120, self._open_sample)
 
         # 顶层窗口自身也必须关掉默认右键菜单：右键释放时 Qt 派发的
@@ -1404,7 +1414,9 @@ class MainWindow(LocalServiceActionsMixin, QMainWindow):
             if mm.isVisible():
                 # 编辑后只重画脏格附近；结构 / 换图集等失效条件由
                 # MiniMap.refresh_cells 自己判断并回退全量。
-                mm.minimap.refresh_cells(mm.minimap.take_dirty_cells())
+                mm.minimap.refresh_cells(
+                    mm.minimap.take_dirty_cells(),
+                    rect=mm.minimap.take_dirty_rect())
         except RuntimeError:
             return                      # 同上，面板已销毁时忽略
 
@@ -1798,6 +1810,7 @@ class MainWindow(LocalServiceActionsMixin, QMainWindow):
         self.statusBar().showMessage("已修改图集设置（可撤销）")
 
     def _on_layer_selected(self, layer):
+        self._cancel_fill_preview()
         self.state.current_layer = layer if isinstance(layer, TileLayer) else None
         self.scene.current_layer = self.state.current_layer
         # 视图开关的「当前层」允许是对象层（Tiled 的高亮当前层同样适用），
@@ -1902,16 +1915,32 @@ class MainWindow(LocalServiceActionsMixin, QMainWindow):
         self.state.undo_stack.push(cmd)
 
     def _refresh_layer(self, layer, cells=None):
+        # 图层内容已变，正在显示的填充预览失效（下次 hover 重算）。
+        self._fill_preview_epoch += 1
+        # 大填充时逐格局部失效 = N × 已建档位数次 Qt 绘制调用，超过交互预算；
+        # 直接走 invalidate_all 的懒重建，并只给迷你地图记一个包围盒。
+        big_fill = False
+        mm = getattr(self, "minimap_dock", None)
+        if (cells is not None and getattr(layer, "width", 0)
+                and getattr(layer, "height", 0)):
+            total = layer.width * layer.height
+            if total and (len(cells) > 2000 or len(cells) / total > 0.10):
+                big_fill = True
+                if mm is not None:
+                    mm.minimap.note_dirty_rect((
+                        min(c for c, _ in cells), min(r for _, r in cells),
+                        max(c for c, _ in cells), max(r for _, r in cells)))
+                cells = None
         if cells is not None and not isinstance(cells, (list, tuple)):
             cells = list(cells)
         self.scene.refresh_layer(layer, cells)
         self._update_title()
         # 层内容变了，同区域的抓取虚影必须重新读取实时格，不能复用旧快照。
         self._capture_cache = None
-        mm = getattr(self, "minimap_dock", None)
         if mm is not None:
             if cells is None:
-                mm.minimap.invalidate_full()   # 整层失效 → 概览全量重建
+                if not big_fill:
+                    mm.minimap.invalidate_full()   # 整层失效 → 概览全量重建
             elif cells:
                 mm.minimap.note_dirty_cells(cells)
 
@@ -1970,12 +1999,14 @@ class MainWindow(LocalServiceActionsMixin, QMainWindow):
             split_gid(int(v or 0))[0] for line in stamp for v in line)
 
     def _on_press(self, col: int, row: int):
+        self._cancel_fill_preview()
         if not self.state.can_edit():
             self.statusBar().showMessage("当前层只读或版本只读，无法编辑")
             return
-        if (self.state.tool_id == "brush"
+        if (self.state.tool_id in ("brush", "fill")
                 and not self._brush_has_content(self.state)):
             # 不拿空值代替、不开始笔划、不写撤销栈：等于「无法干任何事」。
+            # 填充同样需要笔刷内容：gid=0 时填充会把整片区域擦成 0。
             self.statusBar().showMessage(
                 "画笔还没选瓦片：先点图块集 / 右键地图上的瓦片，或右键拖动抓取图章")
             return
@@ -2021,13 +2052,37 @@ class MainWindow(LocalServiceActionsMixin, QMainWindow):
         else:
             self.state.stroke_continue(col, row)
 
+    def _fill_mask(self):
+        """当前瓦片选区转成的填充闭区间 ``(c0,r0,c1,r1)``；无选区返回 None。"""
+        sel = getattr(self, "_tile_selection", None)
+        if not sel:
+            return None
+        c0, r0, cols, rows = sel
+        return (c0, r0, c0 + cols - 1, r0 + rows - 1)
+
     def _do_fill(self, layer, col, row):
+        # 对象层没有 cells/index/in_bounds，直接填充会 AttributeError。
+        if not isinstance(layer, TileLayer):
+            self.statusBar().showMessage("填充只能用于瓦片层")
+            return
         target = self._automap_write_target()
         if target is not None:
             layer = target                    # 填充标记层而不是渲染层
-        if not layer.in_bounds(col, row):
+        if not isinstance(layer, TileLayer) or not layer.in_bounds(col, row):
             return
-        cells = self.state.tool.fill_region(self.state, layer, col, row)
+
+        # 瓦片选区存在时，填充被限制在「选区 ∩ 起点同色连通区」。
+        mask = self._fill_mask()
+        if mask is not None:
+            c0, r0, c1, r1 = mask
+            if not (c0 <= col <= c1 and r0 <= row <= r1):
+                self.statusBar().showMessage("起点不在选区内，未改动")
+                return
+
+        cells = self.state.tool.fill_region(
+            self.state, layer, col, row,
+            match_key=self._automap_marker if target is not None else None,
+            mask=mask)
         if not cells:
             self.statusBar().showMessage("填充：起点与笔刷同色或越界，未改动")
             return
@@ -2038,18 +2093,22 @@ class MainWindow(LocalServiceActionsMixin, QMainWindow):
             self.state.undo_stack.beginMacro("填充并自动映射")
             self._automap_macro = True
         self.state.begin_region_stroke(layer, self._refresh_layer, None, text="填充")
-        for c, r, new in cells:
-            self.state.write_region_cell(c, r, new)
+        self.state.write_region_cells(cells)
         result = self.state.end_stroke()
+        added = 0
         if result and self._automap_while_drawing and self._automapper is not None:
             # 填充是一次性操作，松手式收敛做一次统一重算即可。
-            self._apply_automap(area=tuple(result["bounds"]), macro=False)
+            added = self._apply_automap(area=tuple(result["bounds"]), macro=False)
         if self._automap_macro:
             self.state.undo_stack.endMacro()
             self._automap_macro = False
         if result:
-            self.statusBar().showMessage(
-                f"填充完成：{len(cells)} 格（一条撤销可还原）")
+            msg = f"填充完成：{len(cells)} 格"
+            if mask is not None:
+                msg += "（限选区）"
+            if live:
+                msg += f" + 过渡 {added} 格" if added else "（自动映射无输出）"
+            self.statusBar().showMessage(msg + "（一条撤销可还原）")
 
     def _on_release(self, *_):
         result = self.state.end_stroke()
@@ -2075,6 +2134,35 @@ class MainWindow(LocalServiceActionsMixin, QMainWindow):
                     f"（当前笔刷 gid={self.state.brush_gid}）"
                 )
 
+    def _cancel_fill_preview(self):
+        """取消尚未触发 / 已显示的填充预览（切工具、落笔、改内容时调用）。"""
+        self._fill_preview_timer.stop()
+        self._fill_preview_pending = None
+        self._fill_preview_key = None
+        self.scene.clear_fill_preview()
+
+    def _commit_fill_preview(self):
+        """延迟到静止后计算一次填充区域；与真正落笔用同一套匹配参数。"""
+        pending = self._fill_preview_pending
+        self._fill_preview_pending = None
+        if pending is None:
+            return
+        layer, col, row, key = pending
+        if (self.state.tool_id != "fill" or not isinstance(layer, TileLayer)
+                or self.state.current_layer is not layer):
+            return
+        target = self._automap_write_target()
+        cells = self.state.tool.fill_region(
+            self.state, layer, col, row,
+            match_key=self._automap_marker if target is not None else None,
+            mask=self._fill_mask(), max_cells=20000)
+        if not cells:
+            self.scene.clear_fill_preview()
+            self._fill_preview_key = None
+            return
+        self.scene.set_fill_preview(cells, len(cells))
+        self._fill_preview_key = key
+
     def _on_hover(self, col: int, row: int, raw: int):
         self._hover_cell = (col, row)
         self.scene.set_cursor_cell(col, row)
@@ -2085,7 +2173,29 @@ class MainWindow(LocalServiceActionsMixin, QMainWindow):
             self.scene.set_stamp_preview(stamp, col, row)
         else:
             self.scene.clear_stamp_preview()
+
+        # 填充工具：静止 120ms 后显示将被改写的区域；同样的 key 不重复计算。
         layer = self.state.current_layer
+        if (self.state.tool_id == "fill" and isinstance(layer, TileLayer)
+                and self._brush_has_content(self.state)
+                and layer.in_bounds(col, row)):
+            mask = self._fill_mask()
+            if mask is None or (mask[0] <= col <= mask[2]
+                                and mask[1] <= row <= mask[3]):
+                key = (id(layer), self._fill_preview_epoch, col, row,
+                       int(self.state.brush_gid),
+                       self._automap_write_target() is not None, mask)
+                same_pending = (self._fill_preview_pending is not None
+                                and self._fill_preview_pending[3] == key)
+                if key != self._fill_preview_key and not same_pending:
+                    self._cancel_fill_preview()
+                    self._fill_preview_pending = (layer, col, row, key)
+                    self._fill_preview_timer.start(120)
+            else:
+                self._cancel_fill_preview()
+        else:
+            self._cancel_fill_preview()
+
         name = layer.name if layer is not None else "-"
         self.statusBar().showMessage(
             f"({col}, {row})  gid={raw}  层={name}  笔刷={self.state.brush_gid}"
@@ -2121,7 +2231,12 @@ class MainWindow(LocalServiceActionsMixin, QMainWindow):
     def _set_object_tool(self, tid: str):
         # 「框选 M」与「选择对象 S」已合并：旧 id 一律落到同一个状态机，
         # 旧测试 / 探针调用 _set_object_tool("tileselect") 也照常工作。
+        self._cancel_fill_preview()
         tid = canonical_tool_id(tid)
+        if tid == "fill" and not isinstance(self.state.current_layer, TileLayer):
+            # 对象层没有 cells/index/in_bounds；不切工具、不取消当前操作。
+            self.statusBar().showMessage("填充只能用于瓦片层")
+            return
         self._cancel_object_tool()
         self._cancel_object_paste(silent=True)   # 切工具时收起吸附中的副本
         # 分段输入框只在标尺工具下出现（brush/eraser/fill 走下面的早返回分支）
@@ -2152,13 +2267,19 @@ class MainWindow(LocalServiceActionsMixin, QMainWindow):
         self._hover_resize_cursor = None
 
     def _target_object_layer(self):
+        """对象绘制落点 = 当前活动对象层，绝不落到别的层。
+
+        以前有 fallback「活动层不是对象层时退回第一个对象层」，导致在瓦片层
+        或用另一对象层时画的对象跑到别层、框看着像没显示。现在严格锁定当前层：
+        不在对象层就返回 None，由调用方提示先选对象层。
+        """
         doc = self.state.doc
         if doc is None:
             return None
-        layer = self._object_layer
-        if isinstance(layer, ObjectLayer) and any(l is layer for l in doc.layers):
+        layer = self._editable_object_layer()
+        if layer is not None and any(l is layer for l in doc.layers):
             return layer
-        return next((l for l in doc.layers if isinstance(l, ObjectLayer)), None)
+        return None
 
     @staticmethod
     def _object_layer_of(doc, obj):
@@ -2902,6 +3023,35 @@ class MainWindow(LocalServiceActionsMixin, QMainWindow):
         return (col0 * doc.tile_w, row0 * doc.tile_h,
                 (col0 + cols) * doc.tile_w, (row0 + rows) * doc.tile_h)
 
+    def _shrink_selection_to_content(self, sel):
+        """把框选收缩到范围内「实际有瓦片」的最小外接格区，不改视图。
+
+        例：框 (1,1)-(100,100)，实际只有 (30,30)-(50,50) 非空 →
+        选区变成 (30,30,21,21)。全空时保留原框（否则用户拖完框选框直接消失，
+        无从知道刚才框了哪里）。只处理瓦片层；对象层没有 get/in_bounds。
+        """
+        layer = getattr(self, "_active_layer", None)
+        if layer is None or not hasattr(layer, "get") or not hasattr(layer, "in_bounds"):
+            return sel
+        col0, row0, cols, rows = sel
+        lo_c = lo_r = None
+        hi_c = hi_r = -1
+        for r in range(row0, row0 + rows):
+            for c in range(col0, col0 + cols):
+                if not layer.in_bounds(c, r) or not layer.get(c, r):
+                    continue
+                if lo_c is None or c < lo_c:
+                    lo_c = c
+                if lo_r is None or r < lo_r:
+                    lo_r = r
+                if c > hi_c:
+                    hi_c = c
+                if r > hi_r:
+                    hi_r = r
+        if lo_c is None:
+            return sel
+        return (lo_c, lo_r, hi_c - lo_c + 1, hi_r - lo_r + 1)
+
     def _in_selection(self, x, y):
         if not self._sel_rect:
             return False
@@ -3009,6 +3159,7 @@ class MainWindow(LocalServiceActionsMixin, QMainWindow):
             self.scene.set_selection_rect(self._sel_rect)
 
     def _on_tile_select_release(self, x, y):
+        self._cancel_fill_preview()
         if self._sel_dragging:
             self._sel_dragging = False
             rect = self._norm_rect(self._sel_start, (x, y))
@@ -3018,9 +3169,10 @@ class MainWindow(LocalServiceActionsMixin, QMainWindow):
                 self.scene.set_selection_rect(None)
                 self.statusBar().showMessage("已取消瓦片选区")
                 return
-            self._tile_selection = self._rect_to_cells(rect)
+            sel = self._shrink_selection_to_content(self._rect_to_cells(rect))
+            self._tile_selection = sel
             # 显示框与实际选区统一吸附到格线，避免「看起来 3×2、实际 4×2」。
-            self._sel_rect = self._cells_to_rect(self._tile_selection)
+            self._sel_rect = self._cells_to_rect(sel)
             self.scene.set_selection_rect(self._sel_rect)
             # 当前在瓦片层：对象对鼠标透明，拖框只框瓦片、绝不选中对象。
             # （要框对象请先切到对象层；Triggers 层拖框仍会同时框到瓦片。）
@@ -3102,24 +3254,17 @@ class MainWindow(LocalServiceActionsMixin, QMainWindow):
         self.scene.set_selection_rect(self._sel_rect)
 
     def _visible_objects_in_rect(self, rect: QRectF):
-        """收集所有**可见对象层**里与 rect 相交的对象（跨层选择用）。
+        """收集**当前活动对象层**里与 rect 相交的对象（严格层隔离）。
 
-        选择 / 框选不应受「当前激活层」限制：点中对象（`_hit_object`）早已跨
-        所有对象层，框选也要对齐同一语义。瓦片层本身不参与，只贡献可见性过滤。
+        用户要求选 A 层时不能框到 B 层的对象。点选（``_hit_object``）与框选
+        统一走 :meth:`_editable_object_layer`，两层语义一致；瓦片层本身不参与。
         """
-        if not self._objects_interactive():
+        layer = self._editable_object_layer()
+        if layer is None or not layer.visible:
             return []
-        doc = self.state.doc
-        if doc is None:
-            return []
-        out = []
-        for layer in doc.layers:
-            if not isinstance(layer, ObjectLayer) or not layer.visible:
-                continue
-            for o in layer.objects:
-                if getattr(o, "visible", True) and self._object_rect(o).intersects(rect):
-                    out.append(o)
-        return out
+        return [o for o in layer.objects
+                if getattr(o, "visible", True)
+                and self._object_rect(o).intersects(rect)]
 
     def _on_object_marquee_release(self, x, y):
         if not self._obj_marquee:
@@ -3714,6 +3859,7 @@ class MainWindow(LocalServiceActionsMixin, QMainWindow):
     # ---- 编辑多边形 / 折线顶点 ----
     def _clear_tile_selection(self):
         """复位瓦片框选的全部状态（切图层 / 取消工具 / 文档重载时调用）。"""
+        self._cancel_fill_preview()
         self._tile_selection = None
         self._sel_rect = None
         self._sel_dragging = False
@@ -3828,34 +3974,35 @@ class MainWindow(LocalServiceActionsMixin, QMainWindow):
         x, y, w, h = obj.bounds(tw, th)
         return QRectF(x, y, w, h)
 
-    def _objects_interactive(self) -> bool:
-        """对象是否参与鼠标命中 / 交互。
+    def _editable_object_layer(self):
+        """当前唯一可绘制 / 可选中的对象层；非对象层返回 None。
 
-        用户明确要求：当前在瓦片层（如 Ground）时，对象层（如 Triggers）的
-        对象要对鼠标完全「透明」——点不到、框不到、悬停不出缩放箭头、右键
-        也不弹对象菜单。
-
-        判定用「当前层不是瓦片层」而非「必须是对象层」：活动层为 None（如
-        刚建窗口 / 未指定层）时对象仍可交互，避免初始化流程里对象突然全失效。
-        只有明确处于瓦片层时才让对象透明。
-
-        注意 Triggers 层拖框框到 Ground 瓦片仍然保留（对象层框选会同时写
-        瓦片选区），这里的守卫只管「对象能不能被鼠标命中」这一方向。
+        用户要求严格层隔离：选中 A 对象层时，只能对 A 层的对象操作，不能
+        点到 / 框到 B 对象层的对象，更不能对瓦片层执行对象操作。节点图等
+        其它面板不受影响（它们不调用这个守卫）。
         """
-        return not isinstance(self._active_layer, TileLayer)
+        layer = self._active_layer
+        if not isinstance(layer, ObjectLayer):
+            return None
+        return layer
+
+    def _objects_interactive(self) -> bool:
+        """对象是否参与鼠标命中 / 交互：仅当活动层是对象层时。
+
+        与 :meth:`_editable_object_layer` 同一口径，保证「绘制落点 / 点选 /
+        框选 / 右键」四处锁定同一层。活动层为 None（刚建窗口）时对象不参与，
+        避免初始化流程里误选到别的层。
+        """
+        return self._editable_object_layer() is not None
 
     def _hit_object(self, x: float, y: float):
-        if not self._objects_interactive():
+        """点命中：只在实际活动对象层里找，绝不跨到别的对象层。"""
+        layer = self._editable_object_layer()
+        if layer is None or not layer.visible:
             return None, None
-        doc = self.state.doc
-        if doc is None:
-            return None, None
-        for layer in reversed(doc.layers):
-            if not isinstance(layer, ObjectLayer) or not layer.visible:
-                continue
-            for obj in reversed(layer.objects):
-                if self._object_rect(obj).contains(x, y):
-                    return layer, obj
+        for obj in reversed(layer.objects):
+            if self._object_rect(obj).contains(x, y):
+                return layer, obj
         return None, None
 
     # ---------------- 对象选中包围框 / 整组拖动 / 组合 / 对齐 ----------------
@@ -3876,13 +4023,17 @@ class MainWindow(LocalServiceActionsMixin, QMainWindow):
         return QRectF(x0, y0, x1 - x0, y1 - y0)
 
     def _select_object_with_group(self, obj):
-        """选中对象：若它属于某个组合，则选中组内全部对象（跨对象层）。"""
+        """选中对象：若属于某组合，只选中**当前活动对象层**内的同组成员。
+
+        严格层隔离：不能借「组」跨到别的对象层选中对象。跨层组仍在数据层保留，
+        但在画布上点选时只会带出当前层的成员。
+        """
         from rwmap.document.properties import EDITOR_GROUP_PROPERTY
         gid = obj.properties.get(EDITOR_GROUP_PROPERTY) if obj.properties else None
         if gid:
-            objs = [o for l in self.state.doc.layers
-                    if isinstance(l, ObjectLayer)
-                    for o in l.objects
+            layer = self._editable_object_layer()
+            pool = [layer] if layer is not None else []
+            objs = [o for l in pool for o in l.objects
                     if o.properties.get(EDITOR_GROUP_PROPERTY) == gid]
             if objs:
                 self.scene.set_selected_objects(objs)

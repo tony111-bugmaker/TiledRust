@@ -79,6 +79,23 @@ class MiniMapIncrementalTest(unittest.TestCase):
         full = self.mm._overview.toImage().copy()
         self.assertEqual(_diff(partial, full), 0)
 
+    def test_dirty_rect_matches_full_pixelwise(self):
+        # 大填充只记一个包围盒，结果必须与全量重建完全一致。
+        changes = [(3, 3, 1), (4, 4, 2), (10, 10, 3)]
+        self._change(changes)
+        self.mm.note_dirty_rect((3, 3, 10, 10))
+        self.mm.refresh_cells(self.mm.take_dirty_cells(),
+                              rect=self.mm.take_dirty_rect())
+        partial = self.mm._overview.toImage().copy()
+        self.mm.refresh_overview()
+        self.assertEqual(_diff(partial, self.mm._overview.toImage()), 0)
+
+    def test_dirty_rect_merges_and_clears(self):
+        self.mm.note_dirty_rect((1, 1, 3, 3))
+        self.mm.note_dirty_rect((5, 2, 6, 8))
+        self.assertEqual(self.mm.take_dirty_rect(), (1, 1, 6, 8))
+        self.assertIsNone(self.mm.take_dirty_rect())
+
     def test_partial_refresh_at_corners_and_adjacent_cells(self):
         changes = [(0, 0, 1), (15, 15, 2), (7, 7, 3), (8, 7, 4)]
         self._change(changes)

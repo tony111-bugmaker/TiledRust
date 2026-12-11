@@ -184,6 +184,9 @@ class ObjectToolsUiTest(unittest.TestCase):
 
     def setUp(self):
         self.w._open(self.sample)
+        # 严格层隔离（2026-11-29）：对象绘制只落当前活动对象层；示例地图
+        # 默认打开在 Ground 瓦片层，先选中对象层再测对象绘制。
+        self.w._on_layer_selected(self._layer())
         self.w.state.undo_stack.clear()
         self.w.scene.set_selected_object(None)
         self.w._set_object_tool("brush")

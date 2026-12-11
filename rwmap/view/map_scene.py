@@ -51,7 +51,10 @@ class ObjectSelectionBoxItem(QGraphicsRectItem):
 
     def __init__(self):
         super().__init__()
-        self.setPen(QPen(QColor(150, 210, 255), 0.6, Qt.DashLine))
+        # 固定屏幕像素虚线：0.6 场景单位在低缩放下会细到看不见、放大又变粗。
+        sel_pen = QPen(QColor(150, 210, 255), 1.2, Qt.DashLine)
+        sel_pen.setCosmetic(True)
+        self.setPen(sel_pen)
         self.setBrush(QColor(150, 210, 255, 28))
         self.setZValue(2001)
         self._scale = 1.0
@@ -94,18 +97,19 @@ class TileStampPreviewItem(QGraphicsItem):
     anchor_mode="center"：几何中心对齐 (col,row)（图章预览，与盖章落点一致）；
     anchor_mode="topleft"：左上角对齐 (col,row)（右键拖动抓取区域时的实时虚影）。
 
-    boundingRect() 固定为「地图 + 四周虚拟留白」，**不随 col/row/stamp 变化**：MapView
+    boundingRect() 固定为当前 sceneRect（动态「内容框 + 四周各一视口」），**不随
+    col/row/stamp 变化**：MapView
     用 MinimalViewportUpdate，若 item 几何随内容变化，旧位置像素不会被正确标脏重绘，
     hover 移动时就会留下一串拖影（与 GridOverlay 采用同一模式）。移动时只显式
     update 旧 / 新两块「内容矩形」，避免全图重绘。
 
     之所以要扩出地图外：图章/抓取虚影可拖到地图边界之外，越界格是真实可见的（红色
     边框提示），若 boundingRect 只锁在地图内，越界格所在的区域不再属于 item 的脏区，
-    视图就不会重绘它们，于是越界部分「看不见」。留白宽度与 MapScene.set_document 的
-    sceneRect 一致，保证光标能到达的越界范围都覆盖得到。
+    视图就不会重绘它们，于是越界部分「看不见」。包围盒跟随 sceneRect，保证光标能
+    到达的越界范围都覆盖得到。
     """
 
-    # 地图外留白倍数（与 MapScene.set_document 的 sceneRect padding 对齐）。
+    # 未入场景时（单测单独构造 item）退回的旧固定留白倍数。
     _PAD_FACTOR = 4
 
     def __init__(self, doc, parent=None):
@@ -134,9 +138,20 @@ class TileStampPreviewItem(QGraphicsItem):
     def boundingRect(self):
         if self.doc is None:
             return QRectF(0, 0, 0, 0)
+        # 越界图章虚影必须画到用户能滚到的任何地方。地图 sceneRect 现在是
+        # 动态的「内容框 + 四周各一视口」，留白至少覆盖当前视口的场景尺寸。
+        # 不能直接读 sceneRect：Qt 查询 sceneRect 时会回调 item.boundingRect，
+        # 在这里再问 sceneRect 会递归爆栈。
         w = self.doc.width * self.doc.tile_w
         h = self.doc.height * self.doc.tile_h
         pad = max(w, h) * self._PAD_FACTOR
+        scene = self.scene()
+        views = scene.views() if scene is not None else ()
+        if views:
+            view = views[0]
+            vp = view.viewport()
+            z = max(abs(view.transform().m11()), 0.05)
+            pad = max(pad, vp.width() / z, vp.height() / z)
         return QRectF(-pad, -pad, w + 2 * pad, h + 2 * pad)
 
     def _origin(self):
@@ -570,6 +585,77 @@ class TileStampPreviewItem(QGraphicsItem):
             painter.restore()
 
 
+class FillRegionPreviewItem(QGraphicsItem):
+    """洪水填充区域的半透明预览：只画即将被改写的格子集合。
+
+    与图章预览一样使用「固定整图 boundingRect + 局部标脏」模式：MapView 是
+    MinimalViewportUpdate，item 几何若随内容变化，旧位置像素不会被标脏，hover
+    移动就会留下拖影。几何复用图章预览的按行合并算法，2 万格也只需画少量矩形
+    和一条轮廓路径。
+    """
+
+    _PAD_FACTOR = 4
+
+    def __init__(self, doc, parent=None):
+        super().__init__(parent)
+        self.doc = doc
+        self._cells: set = set()
+        self._fill: list = []
+        self._path = QPainterPath()
+        self._count = 0
+        self._content = QRectF()
+        self.setZValue(2500)          # 低于图章预览的 3000
+
+    def boundingRect(self):
+        if self.doc is None:
+            return QRectF()
+        pad = self._PAD_FACTOR * max(self.doc.tile_w, self.doc.tile_h)
+        return QRectF(-pad, -pad,
+                      self.doc.width * self.doc.tile_w + 2 * pad,
+                      self.doc.height * self.doc.tile_h + 2 * pad)
+
+    def set_region(self, cells, count=0):
+        """cells 为 ``[(col, row, new_gid), ...]``，与填充结果同格式。"""
+        old = self._content
+        keys = {(c, r) for c, r, _ in cells}
+        tw, th = self.doc.tile_w, self.doc.tile_h
+        self._fill, self._path = TileStampPreviewItem._region_geometry(
+            keys, 0, 0, tw, th)
+        self._cells = keys
+        self._count = count or len(keys)
+        content = QRectF()
+        for rect in self._fill:
+            content = content.united(rect)
+        self._content = content
+        if not old.isEmpty():
+            self.update(old)
+        if not content.isEmpty():
+            self.update(content)
+
+    def clear_region(self):
+        """只清空内容并标脏旧区域，不 removeItem（否则触发整图重绘）。"""
+        if not self._content.isEmpty():
+            self.update(self._content)
+        self._cells = set()
+        self._fill = []
+        self._path = QPainterPath()
+        self._count = 0
+        self._content = QRectF()
+
+    def paint(self, painter, option, widget=None):
+        if not self._fill:
+            return
+        painter.setPen(Qt.NoPen)
+        painter.setBrush(QColor(80, 160, 255, 64))
+        for rect in self._fill:
+            painter.drawRect(rect)
+        pen = QPen(QColor(40, 110, 220, 210), 1.5)
+        pen.setCosmetic(True)
+        painter.setPen(pen)
+        painter.setBrush(Qt.NoBrush)
+        painter.drawPath(self._path)
+
+
 class PastePreviewItem(QGraphicsItem):
     """复制粘贴时跟随鼠标的半透明轮廓（只画形状，不进文档 / 撤销栈）。"""
 
@@ -612,9 +698,14 @@ class MapScene(QGraphicsScene):
         self.grid: GridOverlay | None = None
         self._selected: list = []         # 当前选中对象（支持框选多选），保持顺序
         self._primary = None             # 主对象：属性面板 / 删除 / 拖动编辑用它
+        # 动态平移范围：内容框（地图 + 全部对象）+ 四周各一个视口。
+        # 与节点图同款；setSceneRect 引发 scrollContentsBy 连锁时用锁防重入。
+        self._scene_rect_syncing = False
+        self._zoom_anchor_guard: QRectF | None = None
         self._selection_item = None
         self._obj_sel_box = None       # 对象选中包围框（含全部选中对象的整体外接矩形）
         self._stamp_preview = None
+        self._fill_preview: FillRegionPreviewItem | None = None
         self._pen_preview = None
         self._paste_preview: PastePreviewItem | None = None
         # 对象复制粘贴期间隐藏静态选中框，只留跟随鼠标的虚影；不清除选中数据。
@@ -657,6 +748,7 @@ class MapScene(QGraphicsScene):
         self.clear()
         self.doc = doc
         self._stamp_preview = None
+        self._fill_preview = None     # 填充预览随 clear() 销毁，引用一并清空
         self._pen_preview = None      # clear() 会销毁 item，引用必须一并清空
         self._paste_preview = None    # 复制粘贴虚影同样随 clear() 销毁
         self._paste_selection_hidden = False
@@ -683,20 +775,67 @@ class MapScene(QGraphicsScene):
         if doc is not None:
             self.grid = GridOverlay(doc)
             self.addItem(self.grid)
-            # 四周留一圈虚拟空间：地图 fit 后可能比视口还窄，Qt 会把内容
-            # 强制居中且滚动条范围归零，导致缩放锚点无法补偿（视图乱跳）。
-            # sceneRect 变大后滚动条始终有行程；fitInView 仍只用地图本身的矩形。
-            w, h = doc.width * doc.tile_w, doc.height * doc.tile_h
-            pad = max(w, h) * 4
-            self.setSceneRect(-pad, -pad, w + 2 * pad, h + 2 * pad)
         else:
             self.grid = None
-            self.setSceneRect(0, 0, 800, 600)
+        # 动态平移范围：地图 + 全部对象的内容框，四周各扩一个视口。
+        # 与节点图同款；fitInView 仍只用地图本身的矩形。
+        self._zoom_anchor_guard = None
+        self._ensure_scene_rect()
+
+    # ---------------- 动态平移范围（与节点图同款） ----------------
+    def _content_rect(self) -> QRectF:
+        """内容框 = 地图矩形 ∪ 所有对象层 item 的包围盒（含地图外的对象）。"""
+        if self.doc is None:
+            return QRectF(0, 0, 800, 600)
+        r = QRectF(0, 0, self.doc.width * self.doc.tile_w,
+                   self.doc.height * self.doc.tile_h)
+        for item in self.layer_items.values():
+            r = r.united(item.boundingRect())
+        return r
+
+    def _desired_scene_rect(self) -> QRectF:
+        content = self._content_rect()
+        views = self.views()
+        view = views[0] if views else None
+        vp = view.viewport() if view is not None else None
+        if vp is None or vp.width() <= 0 or vp.height() <= 0:
+            # 视图还没布局好：退回固定大留白，避免滚动条范围为 0。
+            pad = max(content.width(), content.height()) * 4
+            rect = content.adjusted(-pad, -pad, pad, pad)
+        else:
+            z = max(abs(view.transform().m11()), 0.05)
+            mx, my = vp.width() / z, vp.height() / z
+            rect = content.adjusted(-mx, -my, mx, my)
+        guard = self._zoom_anchor_guard
+        if guard is not None:
+            rect |= guard
+        return rect
+
+    @staticmethod
+    def _rect_fuzzy_equal(a: QRectF, b: QRectF, eps: float = 1.0) -> bool:
+        return (abs(a.left() - b.left()) <= eps and abs(a.top() - b.top()) <= eps
+                and abs(a.right() - b.right()) <= eps
+                and abs(a.bottom() - b.bottom()) <= eps)
+
+    def _ensure_scene_rect(self, point=None):
+        """把 sceneRect 同步到「内容框 + 四周各一视口」，范围可增可减。"""
+        if self._scene_rect_syncing:
+            return
+        target = self._desired_scene_rect()
+        if self._rect_fuzzy_equal(self.sceneRect(), target):
+            return
+        self._scene_rect_syncing = True
+        try:
+            self.setSceneRect(target)
+        finally:
+            self._scene_rect_syncing = False
 
     def refresh_layer(self, layer, cells=None):
         item = self.layer_items.get(id(layer))
         if item is None:
             return
+        if isinstance(item, ObjectLayerItem):
+            self._ensure_scene_rect()
         if cells is None:
             item.invalidate_all()
         elif hasattr(item, "invalidate_cells"):
@@ -732,6 +871,7 @@ class MapScene(QGraphicsScene):
         for item in self.layer_items.values():
             if isinstance(item, ObjectLayerItem):
                 item.refresh_all()
+        self._ensure_scene_rect()
 
     def set_show_object_nodes(self, enabled: bool):
         for item in self.layer_items.values():
@@ -776,6 +916,7 @@ class MapScene(QGraphicsScene):
         item = self.layer_items.get(id(layer))
         if isinstance(item, ObjectLayerItem):
             item.refresh_rects(rects, objects)
+            self._ensure_scene_rect()
 
     def refresh_object_region(self, obj):
         """对象被移动 / 改名时，只标脏它自己的那块矩形。"""
@@ -786,6 +927,7 @@ class MapScene(QGraphicsScene):
                 break
         if item is not None:
             item.refresh_rects([object_rect(obj)])
+            self._ensure_scene_rect()
 
     # ---------------- 纯视图显示开关 ----------------
     # 三个开关只决定「QGraphicsItem 怎么画」，永远不改 layer.visible /
@@ -878,7 +1020,10 @@ class MapScene(QGraphicsScene):
         x0, y0, x1, y1 = rect
         if self._selection_item is None:
             item = QGraphicsRectItem()
-            item.setPen(QPen(QColor(80, 170, 245), 0.6, Qt.DashLine))
+            # 瓦片框选边框：固定 1.2 屏幕像素，缩放时粗细不变。
+            sel_pen = QPen(QColor(80, 170, 245), 1.2, Qt.DashLine)
+            sel_pen.setCosmetic(True)
+            item.setPen(sel_pen)
             item.setBrush(QColor(80, 170, 245, 45))
             item.setZValue(2000)
             self.addItem(item)
@@ -952,6 +1097,20 @@ class MapScene(QGraphicsScene):
             self._stamp_preview = TileStampPreviewItem(self.doc)
             self.addItem(self._stamp_preview)
         self._stamp_preview.set_cells(stamp, col, row, "center")
+
+    def set_fill_preview(self, cells, count=0):
+        """显示洪水填充将要改写的区域（半透明蓝 + 轮廓）。"""
+        if self.doc is None or not cells:
+            self.clear_fill_preview()
+            return
+        if self._fill_preview is None:
+            self._fill_preview = FillRegionPreviewItem(self.doc)
+            self.addItem(self._fill_preview)
+        self._fill_preview.set_region(cells, count)
+
+    def clear_fill_preview(self):
+        if self._fill_preview is not None:
+            self._fill_preview.clear_region()
 
     def set_capture_preview(self, cells_2d, col0: int, row0: int):
         """右键拖动抓取时：把要抓的区域（当前层实时格）以半透明虚影显示在抓取位置。"""

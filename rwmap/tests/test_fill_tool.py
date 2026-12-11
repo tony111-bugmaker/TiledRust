@@ -2,6 +2,7 @@
 import unittest
 from types import SimpleNamespace
 
+from rwmap.document.gid import make_gid
 from rwmap.document.layer import TileLayer
 from rwmap.tools.fill_tool import FillTool
 
@@ -54,6 +55,43 @@ class FillToolTest(unittest.TestCase):
         layer = make_layer([[1]])
         self.assertIsNone(
             self.tool.desired_gid(SimpleNamespace(brush_gid=5), layer, 0, 0))
+
+    def test_match_key_normalizes_before_compare(self):
+        # 自动映射场景：set 层里 126(首格) 与 190(同图集非首格) 都算 Grass 标记，
+        # 归一化后应连成一片；输出的 new_gid 仍是原始笔刷值。
+        layer = make_layer([[1, 190, 1], [1, 126, 1], [1, 190, 1]])
+        key = lambda raw: 126 if int(raw) in (126, 190) else int(raw)
+        out = self.tool.fill_region(
+            SimpleNamespace(brush_gid=9), layer, 1, 0, match_key=key)
+        self.assertEqual({(c, r) for c, r, _ in out},
+                         {(1, 0), (1, 1), (1, 2)})
+        self.assertTrue(all(new == 9 for _, _, new in out))
+
+    def test_match_key_preserves_flip_bits(self):
+        # normalize_marker_gid 会保留翻转位，所以翻转格不应和未翻转格混填。
+        plain, flipped = 126, make_gid(126, h=True)
+        layer = make_layer([[flipped, plain]])
+        key = lambda raw: raw
+        out = self.tool.fill_region(
+            SimpleNamespace(brush_gid=plain), layer, 0, 0, match_key=key)
+        self.assertEqual({(c, r) for c, r, _ in out}, {(0, 0)})
+
+    def test_mask_limits_region(self):
+        layer = make_layer([[1] * 4 for _ in range(4)])
+        out = self.tool.fill_region(
+            SimpleNamespace(brush_gid=9), layer, 1, 1, mask=(1, 1, 2, 2))
+        self.assertEqual({(c, r) for c, r, _ in out},
+                         {(1, 1), (2, 1), (1, 2), (2, 2)})
+
+    def test_mask_rejects_start_outside(self):
+        layer = make_layer([[1] * 4 for _ in range(4)])
+        self.assertIsNone(self.tool.fill_region(
+            SimpleNamespace(brush_gid=9), layer, 0, 0, mask=(2, 2, 3, 3)))
+
+    def test_max_cells_early_exit(self):
+        layer = make_layer([[1] * 8 for _ in range(8)])
+        self.assertIsNone(self.tool.fill_region(
+            SimpleNamespace(brush_gid=9), layer, 0, 0, max_cells=10))
 
 
 if __name__ == "__main__":

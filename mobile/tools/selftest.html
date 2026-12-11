@@ -1,0 +1,61 @@
+<!DOCTYPE html>
+<html lang="zh-CN"><head><meta charset="UTF-8"><title>手机版核心自测</title>
+<style>body{background:#12181e;color:#dbe5ee;font:13px/1.6 system-ui;margin:20px;} h1{font-size:16px;font-weight:500} pre{white-space:pre-wrap}.p{color:#6c8}.f{color:#e66}</style>
+</head><body><h1>手机版核心层自测</h1><pre id="out">运行中…</pre>
+<script type="module">
+const out = document.getElementById('out');
+const lines = [];
+let pass = 0, fail = 0;
+async function check(name, fn) {
+  try { await fn(); pass++; lines.push(`[PASS] ${name}`); }
+  catch (e) { fail++; lines.push(`[FAIL] ${name} — ${e.message}`); }
+}
+function eq(a,b,m=''){ if(a!==b) throw new Error(`${m} 期望 ${b} 实际 ${a}`); }
+function assert(c,m='断言失败'){ if(!c) throw new Error(m); }
+
+const C = await import('../src/core/index.js');
+const { splitGid, makeGid, Camera, PropertyBag, TileLayer, UndoStack, DrawCommand,
+  decodeData, encodeData, parseTmx, serializeTmx, createBlankDocument } = C;
+
+await check('GID 四翻转位往返', () => {
+  for (const [h,v,d] of [[0,0,0],[1,0,0],[0,1,0],[0,0,1],[1,1,1]]) {
+    const s = splitGid(makeGid(12345,!!h,!!v,!!d));
+    eq(s.gid,12345); eq(s.h,!!h); eq(s.v,!!v); eq(s.d,!!d);
+  }
+});
+await check('Camera 往返与 fit', () => {
+  const c = new Camera(0.75,120,-30); const s = c.toScreen(100,200); const w = c.toWorld(s.x,s.y);
+  assert(Math.abs(w.x-100)<1e-6 && Math.abs(w.y-200)<1e-6);
+});
+await check('PropertyBag 类型保持', () => { const b=new PropertyBag(); b.set('a','1','int'); eq(b.get('a'),'1'); eq(b.types.a,'int'); });
+await check('TileLayer index/get/set', () => { const l=new TileLayer({width:10,height:10}); l.set(3,4,7); eq(l.get(3,4),7); });
+await check('UndoStack push/undo/redo + 合并', () => {
+  const doc={dirty:false}, layer={cells:new Uint32Array(10),dirty:false}; const st=new UndoStack();
+  st.push(new DrawCommand(doc,layer,[[0,0,1]],{mergeId:5}));
+  st.push(new DrawCommand(doc,layer,[[1,0,2]],{mergeId:5}));
+  eq(st.index,1); st.undo(); eq(layer.cells[0],0); st.redo(); eq(layer.cells[1],2);
+});
+await check('codec 四种编码往返', () => {
+  const cells=Array.from({length:32},(_,i)=>i+1);
+  for (const [enc,comp] of [['csv',null],['base64',null],['base64','gzip'],['base64','zlib']]) {
+    const r=encodeData(cells,enc,comp);
+    const el=new DOMParser().parseFromString(`<data encoding="${enc}"${comp?` compression="${comp}"`:''}>${r.text}</data>`,'application/xml').documentElement;
+    const d=decodeData(el,cells.length);
+    assert(d.cells.every((v,i)=>v===cells[i]),`${enc}/${comp}`);
+  }
+});
+await check('新建空白地图', () => {
+  const d=createBlankDocument(8,6,20,20);
+  eq(d.width,8); eq(d.height,6); eq(d.tileLayers().length,1);
+});
+await check('金样地图 fetch + 往返', async () => {
+  const t=await (await fetch('../tests/golden_simple.tmx')).text();
+  const d=parseTmx(t,{path:'tests/golden_simple.tmx'});
+  eq(d.width,40); eq(d.allObjects().length,5);
+  const s=serializeTmx(d);
+  const d2=parseTmx(s,{path:'tests/golden_simple.tmx'});
+  eq(d2.allObjects().length,5);
+});
+lines.push(''); lines.push(`结果: ${pass} PASS / ${fail} FAIL`);
+out.innerHTML = lines.map(l => l.startsWith('[PASS]')?`<span class="p">${l}</span>`:l.startsWith('[FAIL]')?`<span class="f">${l}</span>`:l).join('\n');
+</script></body></html>

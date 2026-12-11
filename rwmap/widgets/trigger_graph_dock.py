@@ -44,6 +44,9 @@ from PySide6.QtWidgets import (
 
 from ..commands.object_command import capture, push_object_edit
 from ..document.layer import ObjectLayer
+from ..document.link_refs import (
+    stable_ref, ensure_unique_trigger_id,
+)
 from ..document.map_document import allocate_trigger_id, used_trigger_ids
 from ..document.map_object import object_uid
 from ..document.properties import (
@@ -64,10 +67,18 @@ from ..rw.wave_gen import (
 )
 from ..theme import ASH, INK, PANEL_BORDER_QSS, TEXT, TEXT_DIM, qc
 from .dock_chrome import install_title_bar
+from .graph_layout import layered_positions
 from .trigger_inspector import (
     EDGE_COLORS, THEME, TYPE_COLORS, TriggerInspector, color_for,
     effective_type, prop_label, summary_keys, type_hint, type_label,
 )
+
+# ---- 缩放范围 ----
+# 滚轮下限、动态 sceneRect 与拖拽坐标换算必须共用同一个下限。
+# 旧代码分别写死 0.01 / 0.05 / 0.08：低于 0.05 时 sceneRect 按 0.05 计算，
+# 映射回屏幕后比视口还小，滚动条 range 归零 → 缩到 1%~4% 后完全拖不动。
+MIN_ZOOM = 0.005
+MAX_ZOOM = 4.0
 
 # ---- 节点几何 ----
 NODE_W = 218.0
@@ -171,21 +182,24 @@ def _parse_ids(raw) -> list[str]:
 
 
 def _display_name(node) -> str:
-    """节点的可区分显示名：重名对象（几十个 attack_point）带上编号。
+    """节点的可区分显示名：`名字(编号)`。
 
-    Tiled object_id 在铁锈地图里可能重复，所以优先用节点 key 尾部的唯一
-    `#n` 序号，其次用 object_id。单纯 obj.label 全是「attack_point」，
-    用户无法分辨连线连到了哪一个。
+    连线在内部绑定的是触发器自定义 id（游戏侧也用它解析 alsoActivate），
+    所以显示时把编号直接跟在名字后，重名对象（几十个 attack_point）也能分辨。
+    没有自定义 id 的老对象退回 Tiled object_id，并用节点 key 的 `#n` 区分重复。
     """
-    label = getattr(getattr(node, "obj", None), "label", "") or "?"
-    key = str(getattr(node, "key", "") or "")
-    oid = str(getattr(getattr(node, "obj", None), "object_id", "") or "")
-    suffix = ""
-    if "#" in key:
-        suffix = key[key.rfind("#"):]          # 重复 object_id 的唯一序号，如 #1
-    elif oid:
-        suffix = f"#{oid}"
-    return f"{label}{suffix}"
+    obj = getattr(node, "obj", None)
+    label = getattr(obj, "label", "") or "?"
+    props = getattr(obj, "properties", None)
+    tid = str(props.get("id") or "").strip() if props is not None else ""
+    if not tid:
+        tid = str(getattr(node, "tid", "") or getattr(obj, "object_id", "") or "")
+        key = str(getattr(node, "key", "") or "")
+        if "#" in key:                      # 重复 object_id 的唯一序号
+            tid += key[key.rfind("#"):]
+    if not tid:
+        return label
+    return f"{label}({tid})"
 
 
 def _merge_signature(obj) -> tuple:
@@ -467,6 +481,9 @@ def collect_graph(doc, layer_filter=None) -> GraphData:
         # 旧的 name / id 引用继续走后面的分支，向后兼容。
         return by_key.get(r) or by_tid.get(r) or by_oid.get(r) or by_name.get(r.lower())
 
+    # 去重签名用 set：大图（尸潮之类几百上千对象）用 `edge not in list` 是
+    # O(E²)，600 条边就要做 18 万次 dataclass 比较，实测占 refresh 的四分之一。
+    seen_edges: set[tuple[str, str, str]] = set()
     for node in data.nodes.values():
         props = node.obj.properties
         for prop, (_label, _color, direction) in EDGE_SPECS.items():
@@ -484,9 +501,11 @@ def collect_graph(doc, layer_filter=None) -> GraphData:
                     src, dst = node.key, other
                 else:
                     src, dst = other, node.key
-                edge = GraphEdge(src, dst, prop)
-                if edge not in data.edges:
-                    data.edges.append(edge)
+                sig = (src, dst, prop)
+                if sig in seen_edges:
+                    continue
+                seen_edges.add(sig)
+                data.edges.append(GraphEdge(src, dst, prop))
     return data
 
 
@@ -611,17 +630,19 @@ class NodeItem(QGraphicsObject):
         f.setPointSize(9)
         f.setBold(True)
         painter.setFont(f)
-        title = f"{obj.label}"
-        painter.drawText(QRectF(22, 1, NODE_W - 68, HEADER_H - 2),
-                         Qt.AlignLeft | Qt.AlignVCenter,
-                         _elide(painter, title, NODE_W - 72))
-        # 右上角：普通节点显示 trigger id；整合体换成醒目的「整合×N」徽标
-        f2 = QFont(painter.font())
-        f2.setPointSize(8)
-        f2.setBold(False)
-        painter.setFont(f2)
+        # 标题带编号：连线绑定的是编号，用户看到的名字(编号)要和引用对得上。
+        # 只有整合体才在右上角留徽标，普通节点把整条标题都给名字(编号)。
         merge_count = int(getattr(self.node, "merge_count", 0) or 0)
+        title_right = 68 if merge_count > 1 else 26
+        title = _display_name(self.node)
+        painter.drawText(QRectF(22, 1, NODE_W - title_right, HEADER_H - 2),
+                         Qt.AlignLeft | Qt.AlignVCenter,
+                         _elide(painter, title, NODE_W - title_right - 4))
         if merge_count > 1:
+            f2 = QFont(painter.font())
+            f2.setPointSize(8)
+            f2.setBold(False)
+            painter.setFont(f2)
             badge = f"整合×{merge_count}"
             painter.setPen(Qt.NoPen)
             painter.setBrush(QBrush(QColor("#d8a53a")))
@@ -629,11 +650,6 @@ class NodeItem(QGraphicsObject):
             painter.setPen(QPen(QColor("#1b1b1b")))
             painter.drawText(QRectF(NODE_W - 62, 3, 58, HEADER_H - 6),
                              Qt.AlignCenter, _elide(painter, badge, 56))
-        else:
-            painter.setPen(QPen(QColor(TEXT)))
-            painter.drawText(QRectF(NODE_W - 48, 1, 44, HEADER_H - 2),
-                             Qt.AlignRight | Qt.AlignVCenter,
-                             _elide(painter, "#" + self.node.tid, 42))
 
         # 主体：与网页版一致，第一行「类型 | 中文类型名」，下面按类型模板显示中文属性标签
         f3 = QFont(painter.font())
@@ -1026,7 +1042,8 @@ class EdgeItem(QGraphicsItem):
         col = self._color
         scene = self.scene()
         dock = getattr(scene, "dock", None) if scene is not None else None
-        gpu_mode = bool(getattr(dock, "_gpu_edges", False))
+        gpu_mode = bool(getattr(dock, "_gpu_edges", False)
+                        or getattr(dock, "_fbo_edges", False))
         if not gpu_mode:
             _, pen, brush, no_pen = _edge_resources(col)
             painter.setRenderHint(QPainter.Antialiasing, True)
@@ -1097,7 +1114,8 @@ class GraphOverviewItem(QGraphicsItem):
         painter.setRenderHint(QPainter.Antialiasing, self._draw_edges)
         exposed = option.exposedRect if option is not None else None
         cull = exposed is not None and not exposed.isEmpty()
-        gpu_mode = getattr(self.dock, "_gpu_edges", False)
+        gpu_mode = (getattr(self.dock, "_gpu_edges", False)
+                    or getattr(self.dock, "_fbo_edges", False))
         if self._draw_edges and not gpu_mode:
             col = qc(ASH, 110)
             view = self.dock.view
@@ -1241,8 +1259,29 @@ class GraphEdgeLayerItem(QGraphicsItem):
 
     def paint(self, painter, option, _widget=None):
         dock = self.dock
+        if getattr(dock, "_fbo_edges", False) and dock._fbo_renderer is not None:
+            # 离屏 GL 只产出一张透明连线贴图；本层 z=6，节点 z=20，
+            # QPainter 正常绘制节点时天然盖在连线上。
+            view = dock.view
+            vp = view.viewport() if view is not None else None
+            if vp is not None and vp.width() > 0 and vp.height() > 0:
+                dock._fbo_sync_geometry()
+                dpr = view.devicePixelRatioF()
+                renderer = dock._fbo_renderer
+                img = renderer.render_to_image(
+                    int(vp.width() * dpr), int(vp.height() * dpr),
+                    dock.graph_viewport_matrix())
+                if img is not None and (renderer._instance_count == 0
+                                        or renderer._last_has_pixels):
+                    tl = view.mapToScene(0, 0)
+                    br = view.mapToScene(vp.width(), vp.height())
+                    painter.drawImage(QRectF(tl, br), img)
+                    return
+                # 有边却渲染出全透明贴图：FBO 不可信，立刻回退 QPainter，
+                # 绝不留下「状态栏 FBO-GL、边数正常但一条线都没有」的画面。
+                dock._on_fbo_failed(renderer.fail_reason or "FBO 贴图全透明，回退 QPainter")
         if getattr(dock, "_gpu_edges", False):
-            return                      # GPU 模式：全部边由 GL 层统一绘制
+            return                      # 实验 GPU 模式：全部边由 GL viewport 绘制
         overview = dock._overview_item is not None
         active = dock._active_cache
         if active is None:
@@ -1318,14 +1357,15 @@ class GraphScene(QGraphicsScene):
     def drawBackground(self, painter: QPainter, rect: QRectF):
         """网页版 #canvas 的深色 + 24px 圆点网格（纹理平铺，缩放时不重画）。
 
-        GPU 模式下：QOpenGLWidget 是 view 的 viewport，这里在 QPainter 的
+        GPU 实验模式下：QOpenGLWidget 是 view 的 viewport，这里在 QPainter 的
         native painting 区块里直接调用 GL 渲染器画「点阵 + 全部连线 + 箭头」。
-        节点/标签仍由 QPainter 在此之后正常绘制（z 值更高，自然盖在连线上）。
+        FBO 模式不走这里，连线贴图由常驻 ``GraphEdgeLayerItem`` 绘制（z=6）。
         """
-        if getattr(self.dock, "_gpu_edges", False) and self.dock._gl_widget is not None:
-            eng = self.dock._gl_widget.engine()
+        dock = self.dock
+        if getattr(dock, "_gpu_edges", False) and dock._gl_widget is not None:
+            eng = dock._gl_widget.engine()
             if eng.ready:
-                self.dock._gpu_sync_geometry()   # 有 dirty 才重打包上传
+                dock._gpu_sync_geometry()   # 有 dirty 才重打包上传
                 painter.beginNativePainting()
                 try:
                     eng.render()
@@ -1394,10 +1434,51 @@ class GraphView(QGraphicsView):
     def wheelEvent(self, event):
         factor = 1.15 if event.angleDelta().y() > 0 else 1.0 / 1.15
         new_zoom = self.zoom() * factor
-        if not 0.08 <= new_zoom <= 4.0:
+        # 下限必须低于概览模式的缩放（节点 <28px 时才进概览，zoom 可低到
+        # 0.01 甚至更低）。原下限 0.08 会把「适应视图 / 首次打开」后的概览状态
+        # 锁死：向上滚 new_zoom 仍 <0.08 直接 return，滚轮完全失效。
+        if not MIN_ZOOM <= new_zoom <= MAX_ZOOM:
             event.accept()
             return
+        # 显式锁定鼠标下的场景点。Qt 的 AnchorUnderMouse 在这里不够：缩放后
+        # dock 会按新 zoom 重算动态 sceneRect，滚动条上下限随之收缩，Qt 的
+        # 锚点修正会被裁掉 —— 表现就是「不是朝鼠标那里放大」。
+        # Qt6 的 QWheelEvent 用 position()，Qt5 用 pos()
+        pos = (event.position().toPoint() if hasattr(event, "position")
+               else event.pos())
+        anchor = self.mapToScene(pos)
+        dock = self.scene().dock if self.scene() is not None else None
+        if dock is not None:
+            dock._zoom_anchor_guard = None
         self.scale(factor, factor)
+
+        z = self.zoom()
+        if dock is not None and dock.scene is not None:
+            vp = self.viewport()
+            # 缩放后要让锚点仍落在鼠标处，可见场景矩形应为：
+            # 左上 = 锚点 - 鼠标像素 / z，尺寸 = 视口像素 / z。
+            guard = QRectF(anchor.x() - pos.x() / z,
+                           anchor.y() - pos.y() / z,
+                           vp.width() / z, vp.height() / z)
+            dock._zoom_anchor_guard = guard
+            dock._ensure_scene_rect()
+            # QGraphicsView 滚动条值 = minimum + (可见左上角 - sceneRect.left) * z。
+            # 直接用误差修正会被上下限裁掉，所以先把 sceneRect 扩到能容纳 guard。
+            r = dock.scene.sceneRect()
+            hbar, vbar = self.horizontalScrollBar(), self.verticalScrollBar()
+            hx = hbar.minimum() + int(round((guard.left() - r.left()) * z))
+            vy = vbar.minimum() + int(round((guard.top() - r.top()) * z))
+            hbar.setValue(max(hbar.minimum(), min(hbar.maximum(), hx)))
+            vbar.setValue(max(vbar.minimum(), min(vbar.maximum(), vy)))
+        else:
+            # 没有 dock（独立测试视图）时退回误差修正。
+            cur = self.mapToScene(pos)
+            self.horizontalScrollBar().setValue(
+                self.horizontalScrollBar().value()
+                + int(round((anchor.x() - cur.x()) * z)))
+            self.verticalScrollBar().setValue(
+                self.verticalScrollBar().value()
+                + int(round((anchor.y() - cur.y()) * z)))
         self.zoomChanged.emit(self.zoom())
         event.accept()
 
@@ -1650,7 +1731,11 @@ class GraphView(QGraphicsView):
             self._stop_auto_scroll()
             return
         dx, dy = self._edge_dir
-        step = max(1, int(round(self.AUTO_SCROLL_PX / max(self.zoom(), 0.08))))
+        # QGraphicsView 的滚动条单位是「视口像素」，不是场景单位；
+        # AUTO_SCROLL_PX 已经是屏幕像素步长，不能再除以 zoom。
+        # 之前除一次 → 视口只滚 px/zoom 像素；随后 _move_dragged_node_by
+        # 又除一次 → 节点实际走 px/zoom² 场景单位，非 100% 缩放下与鼠标脱节。
+        step = self.AUTO_SCROLL_PX
         moved_x = moved_y = 0
         if dx:
             bar = self.horizontalScrollBar()
@@ -1674,7 +1759,7 @@ class GraphView(QGraphicsView):
         item = dock.node_items.get(dock._dragging_key)
         if item is None:
             return
-        z = max(self.zoom(), 0.08)
+        z = max(self.zoom(), MIN_ZOOM)
         pos = item.pos()
         item.setPos(pos.x() + screen_dx / z, pos.y() + screen_dy / z)
 
@@ -1692,6 +1777,7 @@ class GraphView(QGraphicsView):
         保留「鼠标事件驱动的一步滚动 + 时间节流」（兼容原有行为与测试），
         在此基础上新增 QTimer 持续驱动：鼠标停在判定区里不动时也会一直滚。
         """
+        dock = self.scene().dock if self.scene() is not None else None
         if not self._auto_scroll_enabled():
             self._stop_auto_scroll()
             return
@@ -1708,16 +1794,24 @@ class GraphView(QGraphicsView):
         if last and now - last < self.AUTO_SCROLL_INTERVAL_MS:
             return
         self._last_auto_scroll_ms = now
-        # 即时走一步：不检查 dragging_key（兼容脱离真实拖动的直接调用 / 测试）。
-        # 定时器后续步骤才检查 dragging_key，保证松手后不再持续滚。
+        # 即时走一步：没有 dragging_key 时（如直接调用）只滚视口；
+        # 真正拖着节点时同步挪节点，否则第一帧节点会落在滚动后的视口后面。
         dx, dy = direction
-        step = max(1, int(round(self.AUTO_SCROLL_PX / max(self.zoom(), 0.08))))
+        # 与 _auto_scroll_tick 用同一套像素语义：滚动条按屏幕像素走，
+        # 场景位移统一交给 _move_dragged_node_by 按 zoom 换算。
+        moved_x = moved_y = 0
         if dx:
             bar = self.horizontalScrollBar()
-            bar.setValue(bar.value() + dx * step)
+            old = bar.value()
+            bar.setValue(old + dx * self.AUTO_SCROLL_PX)
+            moved_x = bar.value() - old
         if dy:
             bar = self.verticalScrollBar()
-            bar.setValue(bar.value() + dy * step)
+            old = bar.value()
+            bar.setValue(old + dy * self.AUTO_SCROLL_PX)
+            moved_y = bar.value() - old
+        if (moved_x or moved_y) and dock is not None and dock._dragging_key is not None:
+            self._move_dragged_node_by(moved_x, moved_y, dock)
 
     def _hit_port(self, sp: QPointF):
         """命中某个节点的端口（黄点）则返回 (item, 'out'/'in')，否则 None。
@@ -1859,6 +1953,27 @@ class TriggerGraphDock(QDockWidget):
         except Exception:                          # noqa: BLE001 - 任何异常都回退
             self._gpu_edges = False
             self._gpu_reason = "GPU 模块导入失败"
+        # ---- 离屏 FBO 连线渲染（默认优先于实验性 GPU 路径）----
+        # 不替换 viewport、不与 QGraphicsView 叠加原生窗口：GL 只把连线画进
+        # 透明 QImage，再由 QPainter 当背景贴图；失败即回退 QPainter。
+        self._fbo_edges = False
+        self._fbo_reason = "未探测"
+        self._fbo_renderer = None
+        if not self._gpu_edges:
+            try:
+                from ..view.graph_fbo_renderer import (
+                    GraphEdgeFBORenderer, probe_fbo_environment,
+                )
+                self._fbo_edges, self._fbo_reason = probe_fbo_environment()
+                if self._fbo_edges:
+                    renderer = GraphEdgeFBORenderer()
+                    if not renderer.initialize():
+                        self._fbo_reason = renderer.fail_reason or "FBO 初始化失败"
+                    else:
+                        self._fbo_renderer = renderer
+            except Exception as exc:                # noqa: BLE001
+                self._fbo_edges = False
+                self._fbo_reason = f"FBO 模块导入失败：{exc}"
         # 浮动状态下本 dock 是独立顶层窗口：右键菜单事件冒泡到这里时，若仍是
         # 默认策略会弹出一个空的原生菜单（一闪而过的空框）。顶层一律关掉。
         self.setContextMenuPolicy(Qt.NoContextMenu)
@@ -1876,6 +1991,9 @@ class TriggerGraphDock(QDockWidget):
         self._dragging_key: str | None = None
         # setSceneRect 引发滚动→itemChange 连锁回调时的重入锁，防拖动出视口爆栈
         self._scene_rect_syncing: bool = False
+        # 滚轮以鼠标为锚点缩放时，需要 sceneRect 额外容纳「当前视口在缩放后
+        # 的场景矩形」。否则滚动条范围会收缩，把 Qt 的锚点修正裁掉。
+        self._zoom_anchor_guard: QRectF | None = None
         # 全局连线层的过滤缓存与同起终点「车道」表（None = 尚未计算）
         self._active_cache: set[str] | None = None
         self._edge_lanes: dict[int, tuple[int, int]] = {}
@@ -2076,6 +2194,7 @@ class TriggerGraphDock(QDockWidget):
         self.doc = doc
         self.undo_stack = undo_stack
         self.on_change = on_change
+        self._zoom_anchor_guard = None
         # 换文档时数据层 key 不再有意义，必须随旧 scene 一起丢弃；否则新建组
         # 会把上个文档残留的 _selected_keys 当成当前选中对象。
         if doc is not old_doc:
@@ -2231,10 +2350,18 @@ class TriggerGraphDock(QDockWidget):
         """目标 sceneRect = 内容框 + 四周各一个视口尺寸（场景坐标）。"""
         r = self._content_rect()
         vp = self.view.viewport()
-        z = max(self.view.zoom(), 0.05)
+        # 必须用真实 zoom：sceneRect 四周各扩「一个视口」，映射回屏幕后
+        # 恰好提供一个视口的平移余量（极限=最近节点刚好完全移出视口）。
+        # 钳到 0.05 会让低缩放下余量缩水甚至归零，边界和拖拽手感都失真。
+        z = max(self.view.zoom(), MIN_ZOOM)
         mx = (vp.width() / z) if vp is not None and vp.width() > 0 else 0.0
         my = (vp.height() / z) if vp is not None and vp.height() > 0 else 0.0
-        return r.adjusted(-mx, -my, mx, my)
+        rect = r.adjusted(-mx, -my, mx, my)
+        # 滚轮缩放时临时保证锚点视口可到达；下次 refresh / 换文档会清掉。
+        guard = getattr(self, "_zoom_anchor_guard", None)
+        if guard is not None:
+            rect |= guard
+        return rect
 
     def _ensure_scene_rect(self, point=None):
         """把 sceneRect 同步到动态范围（可增可减）。
@@ -2567,6 +2694,7 @@ class TriggerGraphDock(QDockWidget):
             self._suppress_fit_once = False
             fit = False
         self._loading = True
+        self._zoom_anchor_guard = None
         self.scene.blockSignals(True)
         self._clear_live_items()
         self._exit_overview()
@@ -2635,44 +2763,16 @@ class TriggerGraphDock(QDockWidget):
             self._rebind_inspector(self._detail_uid, self._detail_oid)
 
     def _topo_layout(self, keys, x0: float, y0: float):
-        """把 ``keys`` 按连线拓扑分层铺开，左上角落在 ``(x0, y0)``。
+        """把 ``keys`` 按 Sugiyama 分层布局铺开，左上角落在 ``(x0, y0)``。
 
-        跨组连线不在 keys 里会被自然忽略，所以每组都能独立从自己的
-        (0, 0) 起排，不会把别的组的位置撑进来。
+        跨组连线端点不在 keys 里会被自动忽略，所以每组都能从自己的
+        (0, 0) 起排。断环、重心法减交叉、中位数对齐都在纯数据层完成。
         """
-        adj = {k: [] for k in keys}
-        indeg = {k: 0 for k in keys}
-        for e in self.data.edges:
-            if e.src in adj and e.dst in indeg:
-                adj[e.src].append(e.dst)
-                indeg[e.dst] += 1
-
-        remaining = set(keys)
-        layers: list[list[str]] = []
-        while remaining:
-            ready = sorted(k for k in remaining if indeg[k] == 0)
-            if not ready:            # 有环：把剩余节点单独放一层
-                ready = sorted(remaining)
-            layers.append(ready)
-            for k in ready:
-                remaining.discard(k)
-            for k in ready:
-                for nxt in adj[k]:
-                    if nxt in remaining:
-                        indeg[nxt] -= 1
-
-        # 节点多时按接近画布比例的网格铺开（宽:高 ≈ 1.4），避免挤成一条竖线
-        rows = 15
-        col_gap = NODE_W + 48
-        row_gap = NODE_H + 30
-        x_base = x0
-        for group in layers:
-            cols = max(1, math.ceil(len(group) / rows))
-            for i, key in enumerate(group):
-                col, row = divmod(i, rows)
-                self.data.nodes[key].x = x_base + col * col_gap
-                self.data.nodes[key].y = y0 + row * row_gap
-            x_base += cols * col_gap + 90
+        edges = [(e.src, e.dst) for e in self.data.edges]
+        result = layered_positions(keys, edges, x0, y0, NODE_W, NODE_H)
+        for key, (x, y) in result.positions.items():
+            self.data.nodes[key].x = x
+            self.data.nodes[key].y = y
 
     def _auto_positions(self, only=None, keys=None, origin=(60.0, 60.0)):
         """按连线做拓扑分层；同层过多时自动网格铺开，避免挤成一条竖线。
@@ -2786,11 +2886,15 @@ class TriggerGraphDock(QDockWidget):
         # 时范围随之扩展/收缩，视口被 clamp 到新合法位置。
         self.view.setTransformationAnchor(QGraphicsView.AnchorViewCenter)
         self.view.fitInView(rect, Qt.KeepAspectRatio)
-        # 节点特别多时不要缩到看不清；用户可以滚轮缩小看全貌
+        # 节点特别多时不要缩到看不清；用户可以滚轮缩小看全貌。
+        # 注意下限 0.32 只对「内容本身不大」的图生效：BFS 分层布局会把长链
+        # 铺成几万像素宽的矩形，fitInView 算出的缩放远低于 0.32，若强行放大
+        # 回来视口就只覆盖中间一小块空白——节点和连线都跑到视口外，看起来
+        # 像「连线没渲染」。内容超大时保留 fit 的缩放，交给概览 item 画全图。
         z = self.view.zoom()
         if z > 1.25:
             self.view.scale(1.25 / z, 1.25 / z)
-        elif z < 0.32:
+        elif z < 0.32 and not self._use_overview():
             self.view.scale(0.32 / z, 0.32 / z)
         self.view.setTransformationAnchor(QGraphicsView.AnchorUnderMouse)
         # 缩放变了 → 重新评估 LOD（概览/细节切换）+ 重建视口内对象
@@ -3197,12 +3301,18 @@ class TriggerGraphDock(QDockWidget):
         # 反复右键「插入」都会依次得到 第一波 → 第二波 → 第三波，不会插到
         # 中间把编号顺序打乱。
         tail_obj = node.obj
-        by_name = {str(o.name or "").strip(): o for o in layer.objects}
+        # 旧数据的 next 写名字，新数据写编号；两种都要能沿链走到末尾。
+        by_ref = {}
+        for o in layer.objects:
+            for alias in (o.name, o.label, o.properties.get("id"),
+                          str(o.object_id) if o.object_id else ""):
+                if alias:
+                    by_ref.setdefault(str(alias).strip().lower(), o)
         seen: set[int] = set()
         while id(tail_obj) not in seen:
             seen.add(id(tail_obj))
             nxt = str(tail_obj.properties.get(WAVE_NEXT_PROPERTY) or "").strip()
-            target = by_name.get(nxt)
+            target = by_ref.get(nxt.split("(", 1)[0].strip().lower())
             if target is None or target is tail_obj:
                 break
             tail_obj = target
@@ -3220,6 +3330,9 @@ class TriggerGraphDock(QDockWidget):
         props.set(WAVE_NAME_PROPERTY, name, "string")
         props.set(WAVE_TIME_PROPERTY, "", "string")
         props.set(WAVE_UNITS_PROPERTY, "", "string")
+        # 新波次先拿到全图唯一编号，前驱的 next 才能绑定编号而非名字。
+        props.set("id", allocate_trigger_id(new_obj, used_trigger_ids(self.doc)),
+                  "string")
         # 分组跟着「按下的那个波次生成器」走：在组页面里连续插波时，
         # 新节点应留在当前组，而不是掉回默认组后从视野里消失。
         src_group = str(node.obj.properties.get(EDITOR_GROUP_PROPERTY) or "").strip()
@@ -3233,8 +3346,9 @@ class TriggerGraphDock(QDockWidget):
         tail_y = node.y
         props.set(EDITOR_NODE_POS_PROPERTY,
                   f"{int(tail_x)},{int(tail_y)}", "string")
-        # 链尾改指向新波次（名字引用）；置前快照已包含该层。
-        tail_obj.properties.set(WAVE_NEXT_PROPERTY, name, "string")
+        # 链尾改指向新波次的编号；置前快照已包含该层。
+        tail_obj.properties.set(WAVE_NEXT_PROPERTY,
+                                str(new_obj.properties.get("id")), "string")
         layer.objects.append(new_obj)
         layer.dirty = True
         self.doc.dirty = True
@@ -3437,13 +3551,13 @@ class TriggerGraphDock(QDockWidget):
                 self.status.setText("请从波次节点拖出连线（下一波，或关联播报/奖励触发器）")
                 return
             before = capture(self._object_layers())
-            # 「下一波」用目标 name（节点名一般唯一，且 wave_gen 编译按名字
-            # 解析）；「波次关联」必须改用节点唯一 key —— attack_point 全叫
-            # 同一个名字，用 name 会互相判重复、且全部解析到第一个点。
+            # 「下一波」绑定目标编号：wave_gen 的 _resolve 按自定义 id →
+            # object_id → 名字解析，改名字不会断链；「波次关联」用节点唯一
+            # key —— attack_point 全叫同一个名字，用 name 会连到第一个点。
             cur_raw = src.obj.properties.get(prop) or ""
             if single:
                 # 一波只允许一个下一波：直接替换，避免分叉（校验层也会拦截）。
-                ref = str(dst.obj.name or dst.obj.object_id).strip()
+                ref = stable_ref(self.doc, dst.obj)
                 self._write_ref_all(src, prop, ref)
             else:
                 # 目标是整合体时给每个成员各写一条引用。整合期间节点图里折叠
@@ -3480,8 +3594,9 @@ class TriggerGraphDock(QDockWidget):
         used = used_trigger_ids(self.doc)
         for node in (src, dst):
             for obj in self._merge_members(node):
-                if not obj.properties.get("id"):
-                    obj.properties.set("id", allocate_trigger_id(obj, used))
+                # 缺失或与别人重复都要修正：重复 id 会让 by_tid 永远命中
+                # 第一个同号对象，重名对象连线就会连错。
+                ensure_unique_trigger_id(self.doc, obj, used)
         tids = [o.properties.get("id") for o in dst_objs
                 if o.properties.get("id")]
         if not tids:
@@ -3613,9 +3728,7 @@ class TriggerGraphDock(QDockWidget):
         used = used_trigger_ids(self.doc)
         for node in (new_owner, new_other):
             for obj in self._merge_members(node):
-                if not obj.properties.get("id"):
-                    obj.properties.set(
-                        "id", allocate_trigger_id(obj, used), "string")
+                ensure_unique_trigger_id(self.doc, obj, used)
         refs = [o.properties.get("id") for o in self._merge_members(new_other)
                 if o.properties.get("id")]
         if not refs:
@@ -3832,7 +3945,12 @@ class TriggerGraphDock(QDockWidget):
         dangling = f" · 悬空引用 {self.data.dangling}" if self.data.dangling else ""
         layers = "、".join(self.data.layer_names) or "无对象层"
         zoom = self.view.zoom() * 100
-        renderer = " · 连线 GPU" if self._gpu_edges else " · 连线 QPainter"
+        if self._gpu_edges:
+            renderer = " · 连线 GPU"
+        elif self._fbo_edges:
+            renderer = " · 连线 FBO-GL"
+        else:
+            renderer = " · 连线 QPainter"
         if self._overview_item is not None:
             self.status.setText(
                 f"概览模式 · 全量节点 {total} · 当前显示 {vis} · 连线 {edges}"
@@ -3965,3 +4083,33 @@ class TriggerGraphDock(QDockWidget):
         if self._gpu_edges and self._gl_widget is not None:
             self._gl_widget.engine().mark_geometry_dirty()
             self._gl_widget.update()
+        if self._fbo_edges and self._fbo_renderer is not None:
+            self._fbo_renderer.mark_geometry_dirty()
+
+    def _fbo_sync_geometry(self):
+        """FBO 路径：几何有 dirty 才重新收集/打包边实例。"""
+        renderer = getattr(self, "_fbo_renderer", None)
+        if not self._fbo_edges or renderer is None or not renderer._dirty:
+            return
+        instances = self._gpu_collect_instances()
+        from ..view.graph_gpu_renderer import pack_edge_instances
+        renderer.set_geometry(pack_edge_instances(instances), len(instances))
+
+    def _on_fbo_failed(self, reason: str):
+        """FBO 渲染失败：立即回退 QPainter 并触发重绘。"""
+        if not self._fbo_edges:
+            return
+        renderer = self._fbo_renderer
+        self._fbo_edges = False
+        self._fbo_reason = reason or "FBO 渲染失败"
+        if renderer is not None:
+            renderer.cleanup()
+            self._fbo_renderer = None
+        try:
+            self.view.viewport().update()
+        except RuntimeError:                       # 控件已销毁
+            pass
+        self.edge_layer.update()
+        if self._overview_item is not None:
+            self._overview_item.update()
+        self._update_status()

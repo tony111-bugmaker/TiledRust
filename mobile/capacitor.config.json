@@ -1,0 +1,8 @@
+{
+  "appId": "com.rustmap.mobile",
+  "appName": "铁锈地图编辑器",
+  "webDir": "dist",
+  "android": {
+    "allowMixedContent": false
+  }
+}

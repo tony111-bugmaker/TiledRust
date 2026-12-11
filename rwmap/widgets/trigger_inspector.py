@@ -14,6 +14,7 @@ import re
 
 from PySide6.QtCore import QPointF, Qt, Signal
 from PySide6.QtGui import QColor, QFont, QPainter, QPen, QWheelEvent
+from rwmap.document.layer import ObjectLayer
 from rwmap.document.map_object import object_uid
 from rwmap.document.properties import (
     HIDDEN_EDITOR_PROPERTIES, MERGE_PRIMARY_PROPERTY,
@@ -1281,13 +1282,17 @@ class TriggerInspector(QWidget):
         if self.doc is None or self.layer is None or self.obj is None:
             return
         from ..commands.object_command import capture, push_object_edit
+        from ..document.link_refs import rewrite_refs_on_rename
 
         primary = self.obj
         specs = [(self.layer, object_uid(primary), primary.object_id)]
         for spec in self.merge_targets:
             if spec not in specs:
                 specs.append(spec)
-        before = capture([spec[0] for spec in specs])
+        # 改名要连带迁移别人指向它的连线引用，而引用可能写在任意对象层，
+        # 所以快照必须覆盖全部对象层，撤销时才能把线和名字一起还原。
+        all_layers = [l for l in self.doc.layers if isinstance(l, ObjectLayer)]
+        before = capture(all_layers)
 
         # 整合体同步前记下每个成员的自定义 id。id 是游戏 alsoActivate /
         # activatedBy 引用的唯一标识，绝不能跟着代表节点一起被覆盖——否则
@@ -1322,6 +1327,32 @@ class TriggerInspector(QWidget):
                     bag.set("id", old_id, "string")
             layer.dirty = True
         self.doc.dirty = True
+
+        # 对象改名（含类型切换时自动改名）后，把仍用旧名字写的连线引用迁到
+        # 该对象的唯一编号，避免整张节点图的连线一起掉线。
+        renames = []
+        for layer, snap in before:
+            for index, old in enumerate(snap):
+                if index >= len(layer.objects):
+                    continue
+                cur = layer.objects[index]
+                no_xml = (getattr(cur, "xml_element", None) is None
+                          and getattr(old, "xml_element", None) is None)
+                if object_uid(cur) != object_uid(old) and not no_xml:
+                    continue
+                old_name = str(old.name or "")
+                new_name = str(cur.name or "")
+                if old_name == new_name:
+                    continue
+                old_aliases = {
+                    old_name, str(old.label or ""),
+                    str(old.properties.get("name") or ""),
+                    str(old.properties.get("label") or ""),
+                }
+                renames.append((cur, old_aliases, new_name))
+        if renames:
+            rewrite_refs_on_rename(self.doc, renames)
+
         pushed = push_object_edit(self.doc, self.undo_stack, before, text,
                                   self._after_change)
         if not pushed:

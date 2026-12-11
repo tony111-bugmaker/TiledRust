@@ -139,8 +139,8 @@ def probe_gl_environment(force: bool | None = None) -> tuple[bool, str]:
 
 # ---- 打包常量 ---------------------------------------------------------------
 FLOATS_PER_INSTANCE = 18
-VERTICES_PER_INSTANCE = 56        # K=8 段 × 6 顶点 + 3 箭头 = 51，向上对齐到 56
-K_SEGMENTS = 8
+VERTICES_PER_INSTANCE = 195      # K=32 段 × 6 顶点 + 3 箭头
+K_SEGMENTS = 32
 
 # 交错布局（单位：float 下标，乘 4 得字节偏移）
 IDX_CTRL0, IDX_CTRL1, IDX_CTRL2, IDX_CTRL3 = 0, 2, 4, 6
@@ -275,7 +275,7 @@ void main() {
 }
 """
 
-# 每实例 51 顶点：K=8 段 × 6（两个三角形） + 3（箭头）。
+# 每实例 195 顶点：K=32 段 × 6（两个三角形） + 3（箭头）。
 _EDGE_VERT = """
 uniform vec2 uViewportPx;
 uniform vec4 uSceneToPx;          // a, d, tx, ty
@@ -297,7 +297,7 @@ out float vPrim;                  // 0=线段, 1=箭头
 flat out int vArrowOn;
 out vec3 vBary;
 
-const int K = 8;
+const int K = 32;
 const int LINE_VERTS = K * 6;
 
 vec2 s2px(vec2 s) {
@@ -324,13 +324,19 @@ void main() {
         vec2 d = s1 - s0;
         float len = length(d);
         vec2 n = len > 1e-4 ? vec2(-d.y, d.x) / len : vec2(0.0, 1.0);
+        vec2 t = len > 1e-4 ? d / len : vec2(1.0, 0.0);
         float h = uHalfWidthPx + 1.5;
+        // 两端各外扩 h：相邻分段 quad 重叠，SDF 端点也一并外扩，消除段间接缝
+        // （不外扩时 8 段贝塞尔会画成虚线）。
+        vec2 s0e = s0 - t * h;
+        vec2 s1e = s1 + t * h;
         vec2 p;
-        if (corner == 0 || corner == 3) p = s0 + n * h;
-        else if (corner == 1 || corner == 4) p = s0 - n * h;
-        else if (corner == 2) p = s1 + n * h;
-        else p = s1 - n * h;
-        vA = s0; vB = s1; vPrim = 0.0; vArrowOn = 0; vBary = vec3(0.0);
+        if (corner == 0) p = s0e + n * h;
+        else if (corner == 3) p = s1e + n * h;
+        else if (corner == 1 || corner == 4) p = s0e - n * h;
+        else if (corner == 2) p = s1e + n * h;
+        else p = s1e - n * h;
+        vA = s0e; vB = s1e; vPrim = 0.0; vArrowOn = 0; vBary = vec3(0.0);
         gl_Position = ndc(p);
     } else {
         int ci = vid - LINE_VERTS;

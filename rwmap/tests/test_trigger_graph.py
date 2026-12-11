@@ -314,6 +314,42 @@ class GraphDockTest(unittest.TestCase):
         self.assertAlmostEqual(dock.view.zoom(), z0 * 2.0, places=3)
         self.assertEqual(item.boundingRect(), before)   # 矢量重绘，无位图拉伸
 
+    def test_wheel_zoom_keeps_scene_point_under_cursor_at_scroll_limit(self):
+        """滚轮必须朝鼠标放大；滚动条到上限时也不能被动态 sceneRect 冲掉锚点。"""
+        from PySide6.QtCore import QPoint, QPointF
+        from PySide6.QtGui import QWheelEvent
+        dock = self._setup()
+        dock.resize(900, 600)
+        dock.show()
+        QApplication.processEvents()
+        view = dock.view
+        view.resetTransform()
+        view.centerOn(600, 300)
+        dock._ensure_scene_rect()
+        QApplication.processEvents()
+        # 强制停在滚动条上限：旧实现在这里缩放会被动态 sceneRect 冲掉锚点
+        view.horizontalScrollBar().setValue(view.horizontalScrollBar().maximum())
+        QApplication.processEvents()
+        pos = QPoint(300, 200)
+
+        def wheel(delta):
+            ev = QWheelEvent(QPointF(pos), QPointF(pos), QPoint(0, 0),
+                             QPoint(0, delta), Qt.NoButton, Qt.NoModifier,
+                             Qt.NoScrollPhase, False)
+            view.wheelEvent(ev)
+            dock._sync_visible()
+            QApplication.processEvents()
+
+        for _ in range(3):
+            anchor = view.mapToScene(pos)
+            wheel(120)
+            after = view.mapToScene(pos)
+            # 滚动条值取整带来的亚像素误差可接受，不能再出现几十场景单位的漂移
+            self.assertAlmostEqual(after.x(), anchor.x(), delta=1.0)
+            self.assertAlmostEqual(after.y(), anchor.y(), delta=1.0)
+        self.assertGreater(view.zoom(), 1.0)
+        self.assertIsNotNone(dock._zoom_anchor_guard)
+
     def test_fit_view_does_not_lock_scene_rect(self):
         """fit_view 不能把 sceneRect 锁死在内容边界，否则把节点拖出边界后视图无法
         继续跟随滚动，节点表现为「移动范围受限 / 拖不动」。"""
@@ -331,6 +367,44 @@ class GraphDockTest(unittest.TestCase):
         self.assertEqual(
             calls, [],
             "fit_view 不应调用 setSceneRect 锁定画布边界，节点应当可拖到任意位置")
+
+    def test_fit_view_keeps_large_graph_nodes_visible(self):
+        """大图 fit 后节点必须落在视口内，否则连线全被裁掉、看起来像不渲染。
+
+        BFS 分层布局会把长链铺成几万像素宽的矩形，fitInView 算出的缩放远低于
+        0.32；旧代码强行放大回 0.32，视口只剩中间一小块空白，节点和连线都跑到
+        视口外。现在内容超大时保留 fit 缩放，交给概览模式画全图。
+        """
+        from PySide6.QtCore import QRectF as _QRectF
+        from rwmap.document.layer import ObjectLayer as _ObjectLayer
+        from rwmap.document.map_document import MapDocument as _MapDocument
+        from rwmap.document.map_object import MapObject as _MapObject
+        from rwmap.document.properties import PropertyBag as _PropertyBag
+
+        dock = self._setup()
+        n = 200
+        objs = []
+        for i in range(n):
+            props = _PropertyBag(values={"id": f"n{i}"})
+            props.values["alsoActivate"] = f"n{(i + 1) % n}"
+            objs.append(_MapObject(
+                object_id=i + 1, name=f"节点{i}", type_="basic", shape="point",
+                x=(i % 40) * 260, y=(i // 40) * 140, properties=props))
+        doc = _MapDocument(width=256, height=128,
+                           layers=[_ObjectLayer(name="Triggers", objects=objs)])
+        dock.set_document(doc)
+        self.w.show()
+        self.w._toggle_trigger_graph(True)
+        QApplication.processEvents()
+
+        vp = dock.view.viewport()
+        vis = _QRectF(dock.view.mapToScene(0, 0),
+                      dock.view.mapToScene(vp.width(), vp.height()))
+        visible_nodes = sum(
+            1 for nd in dock.data.nodes.values()
+            if vis.intersects(_QRectF(nd.x, nd.y, 218, 90)))
+        self.assertGreater(visible_nodes, n * 0.9,
+                           "大图 fit 后大部分节点应落在视口内（连线才不会被裁）")
 
     def test_switch_object_layer_via_combo(self):
         """顶部对象层下拉只列真实层名（没有「全部对象层」），默认 Triggers，
@@ -689,6 +763,58 @@ class GraphDockTest(unittest.TestCase):
         before = bar.value()
         dock.view._auto_scroll_on_drag(QPoint(5, 300))
         self.assertLess(bar.value(), before)
+
+    def test_auto_scroll_step_is_screen_pixels_at_any_zoom(self):
+        """滚动条按屏幕像素走，不能先除以 zoom（QGraphicsView 滚动条单位不是场景单位）。"""
+        dock = self._setup()
+        dock.resize(900, 600)
+        dock.show()
+        QApplication.processEvents()
+        view = dock.view
+        key = next(iter(dock.node_items))
+        dock._dragging_key = key
+        item = dock.node_items[key]
+        view._auto_scroll_paused = False
+        bar = view.horizontalScrollBar()
+
+        for z in (0.5, 2.0):
+            view.resetTransform()
+            view.scale(z, z)
+            dock._ensure_scene_rect()
+            bar.setValue(bar.minimum() + 100)
+            old_bar, old_x = bar.value(), item.pos().x()
+            view._edge_dir = (1, 0)
+            view._auto_scroll_tick()
+            moved = bar.value() - old_bar
+            self.assertEqual(moved, view.AUTO_SCROLL_PX,
+                             f"zoom={z}: 步长应固定为屏幕像素")
+            self.assertAlmostEqual(item.pos().x() - old_x, moved / z, places=5,
+                                   msg=f"zoom={z}: 节点场景位移应等于视口场景位移")
+
+    def test_auto_scroll_immediate_step_also_moves_dragged_node(self):
+        """贴边第一帧就同步节点，避免缩放后第一帧节点落在视口后面。"""
+        from PySide6.QtCore import QPoint
+        dock = self._setup()
+        dock.resize(900, 600)
+        dock.show()
+        QApplication.processEvents()
+        view = dock.view
+        view.resetTransform()
+        view.scale(0.5, 0.5)
+        dock._ensure_scene_rect()
+        key = next(iter(dock.node_items))
+        dock._dragging_key = key
+        item = dock.node_items[key]
+        bar = view.horizontalScrollBar()
+        bar.setValue(bar.minimum() + 100)
+        old_bar, old_x = bar.value(), item.pos().x()
+        view._last_auto_scroll_ms = 0
+        view._auto_scroll_paused = False
+
+        view._auto_scroll_on_drag(QPoint(view.viewport().width() - 5, 300))
+        moved = bar.value() - old_bar
+        self.assertGreater(moved, 0)
+        self.assertAlmostEqual(item.pos().x() - old_x, moved / 0.5, places=5)
 
     def test_edge_layer_is_permanent(self):
         """全局连线层常驻 scene，refresh 不会把它清掉。"""

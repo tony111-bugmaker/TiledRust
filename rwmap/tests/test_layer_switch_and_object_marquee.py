@@ -196,7 +196,11 @@ def _build_multi_window():
 
 
 class CrossLayerSelectionTest(unittest.TestCase):
-    """选择 / 框选不受当前激活层限制（2026-11-21 用户反馈）。"""
+    """选择 / 框选严格锁定当前活动对象层（2026-11-29 用户反馈修订）。
+
+    早期（2026-11-21）用户要求跨层选择，现改为严格单图层：选 A 对象层时
+    不选中 B 对象层的对象，瓦片层时对象对鼠标透明不改变。
+    """
 
     def setUp(self):
         (self.w, self.tile, self.triggers, self.objs,
@@ -220,8 +224,9 @@ class CrossLayerSelectionTest(unittest.TestCase):
         w.view.objectToolReleased.emit(180.0, 180.0)
         self.assertIsNotNone(w._tile_selection)
 
-    def test_object_layer_marquee_selects_all_object_layers(self):
-        # 在 Triggers（对象层）拖框：Units 层对象也要被选中。
+    def test_object_layer_marquee_selects_only_current_layer(self):
+        # 严格层隔离：在 Triggers（对象层）拖框只选 Triggers 的对象，
+        # Units 层对象不再被选中（2026-11-29 用户反馈：选 A 层不能操作 B 层）。
         w = self.w
         w._on_layer_selected(self.triggers)
         w.view.objectToolPressed.emit(80.0, 80.0)
@@ -229,8 +234,16 @@ class CrossLayerSelectionTest(unittest.TestCase):
         w.view.objectToolReleased.emit(180.0, 180.0)
         names = {o.name for o in w.scene.selected_objects}
         self.assertIn("A", names)
-        self.assertIn("U1", names)
+        self.assertNotIn("U1", names)
         self.assertNotIn("H1", names)
+        # 切到 Units 层再框同一区域：只选 Units 的对象。
+        w._on_layer_selected(self.units)
+        w.view.objectToolPressed.emit(80.0, 80.0)
+        w.view.objectToolMoved.emit(180.0, 180.0)
+        w.view.objectToolReleased.emit(180.0, 180.0)
+        names = {o.name for o in w.scene.selected_objects}
+        self.assertIn("U1", names)
+        self.assertNotIn("A", names)
 
     def test_click_on_tile_layer_ignores_object_from_other_layer(self):
         # 用户要求：Ground（瓦片层）对象透明，点 Units 层对象也选不中。
@@ -265,6 +278,66 @@ class CrossLayerSelectionTest(unittest.TestCase):
         self.assertIsNone(w._tile_selection)
         # 框到多个对象 → 选框贴合对象外接矩形（不吸附格线）。
         self.assertIsNotNone(w._sel_rect)
+
+
+class StrictSingleLayerTest(unittest.TestCase):
+    """严格层隔离：绘制落点 / 点选 / 命中只作用于当前活动对象层。
+
+    2026-11-29 用户反馈：选 A 对象层时不能对 B 对象层或瓦片层执行绘制 / 选择；
+    节点图等其它面板不受限制。
+    """
+
+    def setUp(self):
+        (self.w, self.tile, self.triggers, self.objs,
+         self.units, self.hidden) = _build_multi_window()
+        self.w._active_layer = self.tile
+
+    def test_target_layer_is_current_object_layer(self):
+        w = self.w
+        w._on_layer_selected(self.units)
+        self.assertIs(w._target_object_layer(), self.units)
+        w._on_layer_selected(self.triggers)
+        self.assertIs(w._target_object_layer(), self.triggers)
+        # 瓦片层不是对象绘制落点。
+        w._on_layer_selected(self.tile)
+        self.assertIsNone(w._target_object_layer())
+
+    def test_hit_object_only_current_layer(self):
+        w = self.w
+        # (125,125) 同时落在 Triggers.A 与 Units.U1 内。
+        w._on_layer_selected(self.triggers)
+        layer, obj = w._hit_object(125.0, 125.0)
+        self.assertIs(layer, self.triggers)
+        self.assertEqual(obj.name, "A")
+        w._on_layer_selected(self.units)
+        layer, obj = w._hit_object(125.0, 125.0)
+        self.assertIs(layer, self.units)
+        self.assertEqual(obj.name, "U1")
+
+    def test_draw_into_current_layer_only(self):
+        w = self.w
+        w._on_layer_selected(self.units)
+        w._set_object_tool("point")
+        n_before_t = len(self.triggers.objects)
+        n_before_u = len(self.units.objects)
+        w._on_object_tool_press(600.0, 600.0)
+        # 新对象落在 Units，Triggers 数量不变。
+        self.assertEqual(len(self.units.objects), n_before_u + 1)
+        self.assertEqual(len(self.triggers.objects), n_before_t)
+        # 选中的正是刚画的对象，且属于当前层（框能正常显示）。
+        self.assertEqual(len(w.scene.selected_objects), 1)
+        self.assertIn(w.scene.selected_objects[0], self.units.objects)
+        self.assertIsNotNone(w._obj_selection_box())
+
+    def test_tile_layer_cannot_draw_objects(self):
+        w = self.w
+        w._on_layer_selected(self.tile)
+        n_t = len(self.triggers.objects)
+        n_u = len(self.units.objects)
+        w._set_object_tool("point")
+        w._on_object_tool_press(600.0, 600.0)
+        self.assertEqual(len(self.triggers.objects), n_t)
+        self.assertEqual(len(self.units.objects), n_u)
 
 
 if __name__ == "__main__":

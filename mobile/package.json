@@ -1,0 +1,26 @@
+{
+  "name": "rustmap-mobile",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "vite --host 127.0.0.1",
+    "build": "vite build",
+    "test": "node tools/selftest-node.mjs"
+  },
+  "dependencies": {
+    "@capacitor/android": "^7.6.11",
+    "@capacitor/core": "^7.0.0",
+    "@capacitor/filesystem": "^7.0.0",
+    "@capacitor/share": "^7.0.0",
+    "fzstd": "^0.1.0",
+    "pako": "^2.1.0"
+  },
+  "devDependencies": {
+    "@capacitor/cli": "^7.0.0",
+    "@xmldom/xmldom": "^0.9.12",
+    "puppeteer-core": "^26.0.0",
+    "typescript": "^7.0.2",
+    "vite": "^6.0.0"
+  }
+}

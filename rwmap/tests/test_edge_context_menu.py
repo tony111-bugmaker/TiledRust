@@ -218,14 +218,16 @@ class WaveChainRightClickTest(unittest.TestCase):
                    if a.text() == "在其后插入一波")
         act.trigger()
 
-        # 原第一波 → 新第二波（名字引用），链完整
-        self.assertEqual(w1.obj.properties.get(WAVE_NEXT_PROPERTY), "第二波")
+        # 原第一波 → 新第二波：引用绑定新对象的编号，改名也不会断链
         waves = [o for o in dock.doc.layers[0].objects if o.name in ("第一波", "第二波")]
         self.assertEqual(len(waves), 2)
         self.assertFalse(any(o.name == "第三波" for o in dock.doc.layers[0].objects))
         # 源节点没分组时，新波次也不该凭空进组。
         from rwmap.document.properties import EDITOR_GROUP_PROPERTY
         new_obj = next(o for o in waves if o.name == "第二波")
+        first_obj = next(o for o in waves if o.name == "第一波")
+        self.assertEqual(first_obj.properties.get(WAVE_NEXT_PROPERTY),
+                         str(new_obj.properties.get("id")))
         self.assertIsNone(new_obj.properties.get(EDITOR_GROUP_PROPERTY))
 
         # 链完整、第二波已接入；新波次刷兵列表为空，按设计不编译进
@@ -273,7 +275,9 @@ class WaveChainRightClickTest(unittest.TestCase):
                 if not nxt:
                     break
                 current = next((o for o in dock.doc.layers[0].objects
-                                if o.name == nxt), None)
+                                if o.name == nxt
+                                or str(o.properties.get("id")) == str(nxt)
+                                or str(o.object_id) == str(nxt)), None)
                 if current is None:
                     break
             self.assertEqual(chain_names[-1], expected)

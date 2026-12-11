@@ -25,8 +25,8 @@ from PySide6.QtCore import (
     QPointF, QRectF, Qt, QObject, Signal, QRunnable, QThreadPool,
 )
 from PySide6.QtGui import (
-    QBrush, QColor, QFont, QImage, QPainter, QPen, QPixmap, QPolygonF,
-    QTransform,
+    QBrush, QColor, QFont, QFontMetricsF, QImage, QPainter, QPen, QPixmap,
+    QPolygonF, QTransform,
 )
 from PySide6.QtWidgets import QGraphicsItem
 
@@ -179,6 +179,50 @@ for _pen in (_PEN_NORMAL, _PEN_SELECTED, _PEN_PREVIEW):
     _pen.setCosmetic(True)
 _LABEL_FONT = QFont()
 _GROUP_FONT = QFont()
+
+# 名称标签预栅格化：同一张图里重复文本极多（attack_point、单位名等），
+# 每条标签每帧 drawText 的排版成本完全可以省掉。按 (字体, 文本) 缓存透明小图，
+# paint() 里只 drawImage；标签不再烘焙进任何 QImage 缓存块，因此不会被
+# 640 场景单位块边界裁断。字体/颜色变化时 key 自然不同，不会串图。
+_LABEL_SPRITES: dict[tuple, tuple[QImage, float, float]] = {}
+_LABEL_SPRITE_MAX = 512
+
+
+def label_sprite(text: str, font: QFont | None = None,
+                 color: QColor | None = None,
+                 scale: float = 1.0) -> tuple[QImage, float, float]:
+    """返回 ``(透明小图, 基线 ascent, 逻辑图宽)``；同一文本只栅格化一次。
+
+    高缩放下把位图按 ``scale`` 档位放大绘制，再让 ``drawImage`` 缩回逻辑
+    尺寸：屏幕上 1 个字体像素始终对应源图 1 个像素，避免 1× 小图被放大
+    8 倍后出现明显像素块。返回的 ascent / 宽度仍是场景逻辑单位。
+    """
+    font = font if font is not None else _LABEL_FONT
+    color = color if color is not None else _LABEL_YELLOW
+    # 档位离散化（1~8），避免连续缩放把缓存撑爆。
+    q = max(1, min(8, math.ceil(scale - 1e-6)))
+    key = (font.key(), color.rgba(), text, q)
+    got = _LABEL_SPRITES.get(key)
+    if got is not None:
+        return got
+    fm = QFontMetricsF(font)
+    w = max(1, math.ceil(fm.horizontalAdvance(text)) + 4)
+    h = max(1, math.ceil(fm.height()) + 4)
+    ascent = fm.ascent()
+    img = QImage(w * q, h * q, QImage.Format_ARGB32)
+    img.fill(Qt.transparent)
+    p = QPainter(img)
+    p.setRenderHint(QPainter.TextAntialiasing, True)
+    p.scale(q, q)
+    p.setFont(font)
+    p.setPen(color)
+    p.drawText(QPointF(2, 2 + ascent), text)
+    p.end()
+    got = (img, ascent, float(w))
+    if len(_LABEL_SPRITES) >= _LABEL_SPRITE_MAX:
+        _LABEL_SPRITES.clear()
+    _LABEL_SPRITES[key] = got
+    return got
 _GROUP_FONT.setBold(True)
 
 # 纯黄色双向箭头，屏幕固定尺寸；放大到第九轮 9px 的 1.5 倍。
@@ -536,8 +580,10 @@ def build_tile_image(job: TileBuildJob) -> QImage:
     # 以 cosmetic pen 在视图层描画，恒 1 屏幕像素，与节点图连线一致。
     for obj, _bounds in job.entries:
         if getattr(obj, "visible", True):
+            # 标签统一由 paint() 覆盖层绘制，缓存块里绝不烘焙文字——
+            # 否则块边界会把长标签尾巴裁掉。job.show_labels 仅作缓存键。
             _paint_object_pure(p, obj, job.doc, is_selected=False,
-                               show_label=job.show_labels, no_border=True,
+                               show_label=False, no_border=True,
                                images=job.images, label_font=job.label_font,
                                view_scale=job.view_scale)
     p.end()
@@ -709,7 +755,12 @@ class ObjectLayerItem(QGraphicsItem):
         """单个对象在绘制时会占用的区域（框 + 标签 + 箭头），用于裁剪与包围盒。"""
         r = object_rect(obj, self.doc.tile_w, self.doc.tile_h)
         m = effective_handle_size(r, self._scale) * 0.78 + 18
-        return r.adjusted(-m, -m - 18, m, m)
+        # 标签现在按真实宽度画在覆盖层，包围盒/索引必须把它算进去，
+        # 否则右半截标签落在视口暴露区外时 QGraphicsView 不会调用 paint()。
+        right = m
+        if getattr(obj, "name", None) or getattr(obj, "type_", None):
+            right = max(right, label_sprite(obj.label)[2] + 2.0)
+        return r.adjusted(-m, -m - 18, right, m)
 
     def _recompute_content_rect(self):
         tw, th = self.doc.tile_w, self.doc.tile_h
@@ -785,11 +836,15 @@ class ObjectLayerItem(QGraphicsItem):
         return self._content_rect
 
     # ---------------- 选中 / 局部刷新 ----------------
-    def _dirty_rect(self, rect: QRectF) -> QRectF:
+    def _dirty_rect(self, rect: QRectF, obj=None) -> QRectF:
         # 标签画在框上方；箭头整体已挪到框外、从边线往外伸出约 2*half，
         # 余量要留够，否则拖走 / 缩放后框外那截箭头残影擦不掉。
         pad = effective_handle_size(rect, self._scale) * 2.2 + 10
-        return rect.adjusted(-pad, -pad - 6, pad, pad)
+        dirty = rect.adjusted(-pad, -pad - 6, pad, pad)
+        if obj is not None:
+            # 长标签可能伸出 pad 之外；用同一份真实宽度把脏区撑够。
+            dirty = dirty.united(self._obj_bounds(obj))
+        return dirty
 
     def set_selected(self, objs):
         """设置选中对象列表（``objs`` 为可迭代；``MapObject`` 不可哈希，按 id 判等）。
@@ -808,16 +863,16 @@ class ObjectLayerItem(QGraphicsItem):
         removed = [o for o in self.selected if id(o) not in new_ids]
         added = [o for o in objs if id(o) not in self._sel_ids]
         for o in removed:
-            self.update(self._dirty_rect(object_rect(o)))
+            self.update(self._dirty_rect(object_rect(o), o))
         for o in added:
-            self.update(self._dirty_rect(object_rect(o)))
+            self.update(self._dirty_rect(object_rect(o), o))
         self.selected = objs
         self._sel_ids = new_ids
 
     def set_preview(self, obj):
         old = self.preview
         if old is not None:
-            self.update(self._dirty_rect(object_rect(old)))
+            self.update(self._dirty_rect(object_rect(old), old))
         if obj is not None:
             # 预览对象可能出现在任意位置（含地图外），扩张包围盒并令索引失效，
             # 否则视图在地图外时预览对象会被整层剔除而不显示。
@@ -825,7 +880,7 @@ class ObjectLayerItem(QGraphicsItem):
             if self._content_rect is not None:
                 self._content_rect = self._content_rect.united(
                     self._obj_bounds(obj))
-            self.update(self._dirty_rect(object_rect(obj)))
+            self.update(self._dirty_rect(object_rect(obj), obj))
         else:
             # 预览清空：包围盒可能收缩，整体重算。
             self.prepareGeometryChange()
@@ -837,15 +892,15 @@ class ObjectLayerItem(QGraphicsItem):
         self.refresh_all()
 
     def set_show_names(self, enabled: bool):
-        """「视图 → 显示对象名称」。标签本来就画在 _obj_bounds 的留白内，
-        开关只影响 paint，不需要 prepareGeometryChange；整层标脏一次即可。"""
+        """「视图 → 显示对象名称」。标签已改为独立覆盖层，缓存不再烘焙标签，
+        开关只影响 paint；仍保留缓存失效以兼容旧测试语义，实际开销可忽略。"""
         value = bool(enabled)
         if self.show_names == value:
             return
         self.show_names = value
-        self._cache_dirty = True   # 缓存里烘焙了标签，开关切换要重建
+        self._cache_dirty = True
         self._tile_dirty_all = True
-        self._bump_tile_epoch()    # 作废在途建块（旧标签状态的结果不能落地）
+        self._bump_tile_epoch()
         self.update(self.boundingRect())
 
     def refresh_rects(self, rects, objects=None):
@@ -860,8 +915,8 @@ class ObjectLayerItem(QGraphicsItem):
             for rect in rects:
                 self._cb_rect = self._cb_rect.united(
                     rect.adjusted(-24, -24, 24, 24))
-        for rect in rects:
-            self.update(self._dirty_rect(rect))
+        for rect, obj in zip(rects, objects or [None] * len(rects)):
+            self.update(self._dirty_rect(rect, obj))
         # 空间索引按对象增量更新：拖动每帧只挪几个桶，不遍历全层。
         if objects is not None and len(objects) == len(rects):
             if self._index_dirty:
@@ -944,7 +999,8 @@ class ObjectLayerItem(QGraphicsItem):
         # 只烘焙内容，边框每帧以 cosmetic pen 描，恒 1 屏幕像素。
         for obj in self.layer.objects:
             if getattr(obj, "visible", True):
-                self._paint_object(p, obj, False, show_label=show_labels,
+                # 标签在 paint() 覆盖层统一绘制，缓存里不烘焙。
+                self._paint_object(p, obj, False, show_label=False,
                                    no_border=True)
         p.end()
         self._obj_cache = cache
@@ -1275,7 +1331,7 @@ class ObjectLayerItem(QGraphicsItem):
         for obj in self._candidates(dirty):
             if getattr(obj, "visible", True) \
                     and self._obj_bounds(obj).intersects(dirty):
-                self._paint_object(p, obj, False, show_label=self._cache_labels,
+                self._paint_object(p, obj, False, show_label=False,
                                    no_border=True)
         p.end()
 
@@ -1326,6 +1382,7 @@ class ObjectLayerItem(QGraphicsItem):
             else:
                 self._paint_tile_cache(painter, visible, show_labels)
             self._paint_group_frames(painter, group_boxes)
+            self._paint_object_labels(painter, candidates, visible, show_labels)
             self._paint_group_labels(painter, group_boxes, show_labels)
             return
 
@@ -1345,12 +1402,13 @@ class ObjectLayerItem(QGraphicsItem):
                     continue
                 if cull and not self._obj_bounds(obj).intersects(visible):
                     continue
-                # 缓存里已有未选中标签，叠加时只覆盖框 / 节点，标签别画两遍。
+                # 标签统一走覆盖层，这里只覆盖框 / 节点，避免画两遍。
                 self._paint_object(painter, obj, True, show_label=False)
             if self.preview is not None:
                 if not cull or self._obj_bounds(self.preview).intersects(visible):
                     self._paint_object(painter, self.preview, False, preview=True)
             self._paint_group_frames(painter, group_boxes)
+            self._paint_object_labels(painter, candidates, visible, show_labels)
             self._paint_group_labels(painter, group_boxes, show_labels)
             return
 
@@ -1360,12 +1418,47 @@ class ObjectLayerItem(QGraphicsItem):
                 continue
             if cull and not self._obj_bounds(obj).intersects(visible):
                 continue
+            # 标签统一走覆盖层，逐对象路径也不在 _paint_object 里画。
             self._paint_object(painter, obj, id(obj) in sel_ids,
-                               show_label=show_labels)
+                               show_label=False)
         if self.preview is not None:
             if not cull or self._obj_bounds(self.preview).intersects(visible):
                 self._paint_object(painter, self.preview, False, preview=True)
+        self._paint_object_labels(painter, candidates, visible, show_labels)
         self._paint_group_labels(painter, group_boxes, show_labels)
+
+    def _paint_object_labels(self, painter, objs, visible: QRectF,
+                             show_labels: bool):
+        """每帧统一绘制所有可见对象名称——不受任何缓存块边界裁剪。
+
+        用预栅格化小图代替逐条 drawText；同一文本只排版一次，命中缓存后
+        每帧只是一次 drawImage。缩放 <0.5 时调用方已整体跳过。
+        """
+        if not show_labels:
+            return
+        tw = self.doc.tile_w
+        th = self.doc.tile_h
+        painter.save()
+        painter.setRenderHint(QPainter.SmoothPixmapTransform, True)
+        for obj in objs:
+            if not getattr(obj, "visible", True):
+                continue
+            if not (getattr(obj, "name", None) or getattr(obj, "type_", None)):
+                continue
+            img, ascent, width = label_sprite(obj.label, scale=self._scale)
+            x, y = obj.x, obj.y
+            r = object_rect(obj, tw, th)
+            label_rect = QRectF(r.x() - 2, r.y() - 4 - ascent - 2,
+                                width + 4, ascent + 8)
+            if not visible.isEmpty() and not label_rect.intersects(visible):
+                continue
+            # 高 DPI sprite 按字宽比例缩回逻辑尺寸：屏幕像素与源图像素 1:1。
+            ratio = img.width() / width if width else 1.0
+            h = img.height() / ratio
+            painter.drawImage(QRectF(r.x() - 2.0,
+                                     r.y() - 4.0 - ascent - 2.0,
+                                     width, h), img)
+        painter.restore()
 
     def _paint_group_frames(self, painter, group_boxes):
         for hull, col, _gname in group_boxes:

@@ -16,7 +16,7 @@ from PySide6.QtWidgets import (
 
 from ..commands.object_command import ObjectCommand, snapshot
 from ..document.layer import ObjectLayer
-from ..document.map_object import MapObject, parse_points, format_points
+from ..document.map_object import MapObject, object_uid, parse_points, format_points
 from .dock_chrome import apply_panel_theme, install_title_bar
 
 _FIELD = 0          # 伪属性：名称 / 类型 / 位置
@@ -206,13 +206,51 @@ class TriggersDock(QDockWidget):
         else:
             self._edit_field(layer, obj, key, text)
 
+    @staticmethod
+    def _find_target(layer, obj):
+        """按稳定身份找对象；重复 object_id 的地图不能用 id 匹配。"""
+        return (next((o for o in layer.objects
+                      if object_uid(o) == object_uid(obj)), None)
+                or next((o for o in layer.objects
+                         if o.object_id == obj.object_id), None))
+
     def _edit_value(self, layer, obj, key, value):
         def mutate(current_layer):
-            target = next(o for o in current_layer.objects if o.object_id == obj.object_id)
-            target.properties.set(key, value)
+            target = self._find_target(current_layer, obj)
+            if target is not None:
+                target.properties.set(key, value)
         self._commit(mutate, f"修改属性 {key}", layer)
 
+    def _edit_name(self, layer, obj, text):
+        """改名时同步迁移指向旧名字的连线引用，整批一条撤销。"""
+        from ..commands.object_command import capture, push_object_edit
+        from ..document.link_refs import rewrite_refs_on_rename
+
+        if self.doc is None:
+            return
+        all_layers = [l for l in self.doc.layers if isinstance(l, ObjectLayer)]
+        before = capture(all_layers)
+        target = self._find_target(layer, obj)
+        if target is None:
+            return
+        old_aliases = {
+            str(target.name or ""), str(target.label or ""),
+            str(target.properties.get("name") or ""),
+            str(target.properties.get("label") or ""),
+        }
+        target.name = text
+        rewrite_refs_on_rename(self.doc, [(target, old_aliases, text)])
+        layer.dirty = True
+        self.doc.dirty = True
+        pushed = push_object_edit(
+            self.doc, self.undo_stack, before, "修改对象名称", self._after_change)
+        if not pushed:
+            self._after_change()
+
     def _edit_field(self, layer, obj, key, text):
+        if key == "name":
+            self._edit_name(layer, obj, text)
+            return
         values = None
         parsed = None
         if key == "rect":
@@ -252,8 +290,9 @@ class TriggersDock(QDockWidget):
             target.text_style = merged
 
         def mutate(current_layer):
-            target = next(o for o in current_layer.objects
-                          if o.object_id == obj.object_id)
+            target = self._find_target(current_layer, obj)
+            if target is None:
+                return
             if key == "name":
                 target.name = text
             elif key == "type":

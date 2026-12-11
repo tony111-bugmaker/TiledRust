@@ -70,6 +70,8 @@ class ObjectResizeTest(unittest.TestCase):
         w.state.doc = doc
         w.state.profile.write_enabled = True
         w.scene.set_document(doc)
+        # 严格层隔离（2026-11-29）：对象绘制 / 点选只作用于当前活动对象层。
+        w._active_layer = self.layer
         w._set_object_tool("select")
         w.view.resetTransform()          # 固定 1:1，箭头命中坐标才好算
 

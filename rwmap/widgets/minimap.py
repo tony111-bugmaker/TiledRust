@@ -33,6 +33,7 @@ class MiniMap(QWidget):
         self._dragging = False
         self._overview_version = -1   # 生成概览时的图集缓存代次
         self._dirty_cells: set[tuple[int, int]] = set()
+        self._dirty_rect: tuple[int, int, int, int] | None = None
         self._full_invalidate = True  # 结构变化 → 强制全量重建
         # 概览用的图块代表色按 raw gid 缓存；图集缓存换代时整体丢弃。
         self._color_cache: dict[int, int | None] = {}
@@ -173,6 +174,7 @@ class MiniMap(QWidget):
         self._overview = QPixmap.fromImage(img)
         self._overview_version = cache_version()
         self._dirty_cells.clear()
+        self._dirty_rect = None
         self._full_invalidate = False
         self.update()
 
@@ -183,6 +185,24 @@ class MiniMap(QWidget):
             self._dirty_cells.update((c, r) for c, r in cells
                                      if isinstance(c, int) and isinstance(r, int))
 
+    def note_dirty_rect(self, rect):
+        """记录大批改动的格矩形 ``(c0, r0, c1, r1)``（闭区间）。
+
+        大填充有几万到几十万格，逐个塞进 ``_dirty_cells`` 会让 set 膨胀，
+        而防抖后仍然只按包围盒重画，所以这里只保留一个合并后的矩形。
+        """
+        if not rect:
+            return
+        c0, r0, c1, r1 = rect
+        if c1 < c0 or r1 < r0:
+            return
+        if self._dirty_rect is None:
+            self._dirty_rect = (c0, r0, c1, r1)
+        else:
+            a, b, c, d = self._dirty_rect
+            self._dirty_rect = (min(a, c0), min(b, r0),
+                                max(c, c1), max(d, r1))
+
     def invalidate_full(self):
         """图层可见性 / 透明度 / 结构 / 换图集等：下一次刷新强制全量。"""
         self._full_invalidate = True
@@ -191,7 +211,11 @@ class MiniMap(QWidget):
         cells, self._dirty_cells = self._dirty_cells, set()
         return cells
 
-    def refresh_cells(self, cells):
+    def take_dirty_rect(self):
+        rect, self._dirty_rect = self._dirty_rect, None
+        return rect
+
+    def refresh_cells(self, cells, rect=None):
         """只重画脏格附近的一小块概览；任何失效条件成立则回退全量。"""
         doc = self._doc
         if (doc is None or self._overview is None or self._overview.isNull()
@@ -199,17 +223,24 @@ class MiniMap(QWidget):
                 or self._overview_version != cache_version()):
             self.refresh_overview()
             return
-        if not cells:
+        if not cells and rect is None:
             self.update()
             return
         cw = doc.tile_w * self._scale
         ch = doc.tile_h * self._scale
         # 外扩一格：覆盖 drawPixmap 缩放溢出，且相邻格一起重画，
         # 让 clip 边界处的绘制结果与全量重建完全一致。
-        col0 = max(0, min(c for c, _ in cells) - 1)
-        col1 = min(doc.width - 1, max(c for c, _ in cells) + 1)
-        row0 = max(0, min(r for _, r in cells) - 1)
-        row1 = min(doc.height - 1, max(r for _, r in cells) + 1)
+        if rect is not None:
+            col0, row0, col1, row1 = rect
+        else:
+            col0 = min(c for c, _ in cells)
+            col1 = max(c for c, _ in cells)
+            row0 = min(r for _, r in cells)
+            row1 = max(r for _, r in cells)
+        col0 = max(0, col0 - 1)
+        col1 = min(doc.width - 1, col1 + 1)
+        row0 = max(0, row0 - 1)
+        row1 = min(doc.height - 1, row1 + 1)
         px0 = max(0, int(col0 * cw))
         py0 = max(0, int(row0 * ch))
         px1 = min(self._overview.width(), int((col1 + 1) * cw) + 1)

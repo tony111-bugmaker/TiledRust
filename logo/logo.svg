@@ -1,0 +1,15 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 116 116" width="116" height="116">
+  <title>铁锈地图编辑器 logo</title>
+  <desc>Tiled 风格纯色描边 T 字，建造者真图叠于左下部；透明底</desc>
+  <g>
+    <rect x="1.0" y="1.0" width="34" height="34" fill="#2f6fb5" stroke="#1a1a1a" stroke-width="2"/>
+    <rect x="41.0" y="1.0" width="34" height="34" fill="#2f6fb5" stroke="#1a1a1a" stroke-width="2"/>
+    <rect x="81.0" y="1.0" width="34" height="34" fill="#2f6fb5" stroke="#1a1a1a" stroke-width="2"/>
+    <rect x="41.0" y="41.0" width="34" height="34" fill="#2f6fb5" stroke="#1a1a1a" stroke-width="2"/>
+    <rect x="41.0" y="81.0" width="34" height="34" fill="#2f6fb5" stroke="#1a1a1a" stroke-width="2"/>
+  </g>
+  <g transform="translate(-5 49) rotate(-45 36.00 35.50)">
+    <image x="0" y="0" width="72" height="71"
+           href="data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAF8AAABQCAYAAAB/GqkgAAAAAXNSR0IArs4c6QAAAARnQU1BAACxjwv8YQUAAAAJcEhZcwAADsMAAA7DAcdvqGQAAAOoSURBVHhe7dwxSJtRFAXgWMR2NCAUtwRcCyZgu3RJQHBwaKWIFOeAg4uFgFAnByGDUByEDE4O4pClS0HQsZSA6dZFMFJKKQixWwdpuxy4D/6D3JCUa+j5lncQMeTww/W9/0/GcgMYHx//g9i329vbgV57mKLexwOsEkDlB1L5gVR+oKEP3EqlgmTOzs6Q+lcoFJBMPp9HMpeXl0jm5uYGqX8bGxtIZnd3F8lo4I4olR9I5QdS+YHcw8K7C9ze3kYyW1tbSGZpaQnJsGHNhmapVEIyrVYLybDfY9bX15HM4eEhklldXUW6m3cI68oPpPIDqfxAKj8QHQxsuLIdX6PTQDIf3nxAMouLi0iGDddisYhk2M6V/V6n00Ey3oF7cHCAZNjAXXm7gmRq1RqSYX+PDWFd+YFUfiCVH0jlBxpjw5UNKrZzXWgtIJn90j6SYTtI9hpskJ6fnyOZcrmMZLyDmWG74729PSSz1llDMkfVIyTD/h77ma78QCo/kMoPpPID0YHLdp/VahXJbLY2kUy9Ukcy7N7n5OQkkmE/63a7SIbd12VHz+zvMew1vDv6neoOkjk9PUUy7D62rvxAKj+Qyg+k8gO5By57UOm4d4xkasXsEasXG5DsdQfBdsJezVYTycyX5pEMG/7syFtXfiCVH0jlB1L5gdxHymxgMGxoDvK08ChiO3C2i9aVH0jlB1L5gVR+IDpwGe9DTmzgNgrZo9jce6yJ+pPscfSwh3Xza3aXmnuKNbH8ZRnpbuweMxuujK78QCo/kMoPpPIDuZ9SZh/jYfc52QNNE1cTSIl3WBNHz7MPILEj4F6vh9S/xjcy/F9hTdQ/+oY/2/mzn+kp5XtG5QdS+YFUfiD3wPU+Vcx2uM1psqvMfnoot/Mi+wCS9yjb6/gqe985l33Y2r3DZf8QaOCOAJUfSOUHUvmBBhq43qeATx6eICU+YU3UXmYfuBr2wG1320iJZ1gTcz/mkAx7v6wX7zdS6coPpPIDqfxAKj+Qe+B6v2KRaf8mQ+4z1sRcOTvkBjk+Zi4uL5ASs1gTMz9nkAx7v+zetgbuCFD5gVR+IJUfyD1wvbtZ9nsXv8iQ+441MZWfQvp3rnvXSIlprImZR9mBy47Q2eeT2VdZauDeMyo/kMoPpPID0YHLeI+ZmfZjssMlR8rzs9nPtA7bSZccb7/GmmD3cNk/E96vcWR05QdS+YFUfiCVH8g9cBk2hP833uHK6MoPpPIDqfxAKj9MLvcXRKgT13i2wM8AAAAASUVORK5CYII="/>
+  </g>
+</svg>

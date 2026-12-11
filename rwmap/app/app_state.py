@@ -207,3 +207,42 @@ class AppState:
         if self._stroke is None:
             return
         self._write_cell(self._stroke, col, row, new)
+
+    def write_region_cells(self, cells) -> None:
+        """批量写入一个区域笔划：``cells`` 为 ``[(col, row, new_gid), ...]``。
+
+        洪水填充已保证坐标合法且互不重复，因此跳过 ``in_bounds``、changes 查重
+        和 ``changed_bounds``；其余副作用（changes / dirty / bounds 收敛 /
+        pending_refresh）与 ``_write_cell`` 完全一致。刷新仍由 ``end_stroke``
+        一次性收口，一次填充依旧是一条撤销。
+        """
+        stroke = self._stroke
+        if stroke is None or not cells:
+            return
+        layer = stroke["layer"]
+        changes = stroke["changes"]
+        bounds = stroke["bounds"]
+        pending = stroke.get("pending_refresh")
+        width = layer.width
+        for col, row, new in cells:
+            index = row * width + col
+            value = int(new) & 0xFFFFFFFF
+            old = layer.cells[index]
+            if old == value:
+                continue
+            changes[index] = (old, value)
+            layer.cells[index] = value
+            layer.dirty = True
+            self.doc.dirty = True
+            if col < bounds[0]:
+                bounds[0] = col
+            if row < bounds[1]:
+                bounds[1] = row
+            if col > bounds[2]:
+                bounds[2] = col
+            if row > bounds[3]:
+                bounds[3] = row
+            if pending is None:
+                stroke["refresh"](layer, [(col, row)])
+            else:
+                pending.append((col, row))

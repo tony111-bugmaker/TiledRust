@@ -111,10 +111,15 @@ class MapView(QGraphicsView):
                               doc.height * doc.tile_h), Qt.KeepAspectRatio)
         self._needs_fit = False
         self.camera.scale = self.transform().m11()
+        if self.scene() is not None and hasattr(self.scene(), "_ensure_scene_rect"):
+            self.scene()._zoom_anchor_guard = None
+            self.scene()._ensure_scene_rect()
         self.zoomChanged.emit(self.camera.scale)
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
+        if self.scene() is not None and hasattr(self.scene(), "_ensure_scene_rect"):
+            self.scene()._ensure_scene_rect()
         if self._needs_fit:
             QTimer.singleShot(0, self._fit_if_ready)
 
@@ -132,6 +137,16 @@ class MapView(QGraphicsView):
         factor = new_scale / current
         if abs(factor - 1.0) < 1e-9:
             return
+        scene = self.scene()
+        if scene is not None and hasattr(scene, "_zoom_anchor_guard"):
+            # 动态 sceneRect 会随 zoom 改变滚动条范围，把锚点修正裁掉。
+            # 先把「缩放后仍能容纳锚点视口」的矩形并入 sceneRect，再缩放。
+            vp = self.viewport()
+            guard = QRectF(before.x() - pos.x() / new_scale,
+                           before.y() - pos.y() / new_scale,
+                           vp.width() / new_scale, vp.height() / new_scale)
+            scene._zoom_anchor_guard = guard
+            scene._ensure_scene_rect()
         self.scale(factor, factor)
         after = self.mapToScene(pos)
         offset = after - before
@@ -165,6 +180,9 @@ class MapView(QGraphicsView):
         w = self._doc.width * self._doc.tile_w
         h = self._doc.height * self._doc.tile_h
         self.centerOn(w / 2, h / 2)
+        if self.scene() is not None and hasattr(self.scene(), "_ensure_scene_rect"):
+            self.scene()._zoom_anchor_guard = None
+            self.scene()._ensure_scene_rect()
         self.zoomChanged.emit(1.0)
 
     def zoom_fit(self):
