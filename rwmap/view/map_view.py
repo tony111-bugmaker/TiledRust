@@ -46,6 +46,11 @@ class MapView(QGraphicsView):
 
     def __init__(self, scene=None, parent=None):
         super().__init__(scene, parent)
+        # hover 直接回调：绕开 Qt 信号分发（PySide6 的 SignalManager::qt_metacall
+        # 在 hover 高频下会与控件属性赋值/延迟删除形成 C++ 层递归，Python 栈看不到，
+        # 只能从崩溃行的 Signal.emit 定位）。普通 Python 函数调用不经过元对象系统，
+        # 从根上避开这条 C++ 环；hoverCell 信号仍保留给测试/外部监听。
+        self.hover_sink = None
         self.paste_mode = False   # 复制品跟随鼠标，等待左键放置
         self.camera = Camera()
         self._panning = False
@@ -354,7 +359,22 @@ class MapView(QGraphicsView):
             # 悬停 / 图章虚影必须能跟到地图外：预览层本身支持红色越界格，
             # 只在地图内发 hoverCell 会让右键抓出来的图章停在边界上，
             # 没法「整块移到地图外」。真正写格仍由下面的 cellMoved 限制在界内。
-            self.hoverCell.emit(col, row, raw)
+            #
+            # 同一个格子里鼠标像素级移动不重新发：hoverCell 一连到 MainWindow
+            # 就会走「光标格 → 图章预览 → 填充预览 → 状态栏」整条链，其中
+            # 状态栏 setText / QWidgetAction 显隐都是 Qt 元对象调用（dump 里
+            # 的 assignCheckCallable + deferredDeleteQObject）。鼠标每帧都发
+            # 会把这条链刷成高频，既造成「一卡一卡」，也放大 Qt 层信号环直到
+            # 栈溢出。坐标或格子内容真变了才发，视觉结果完全不变。
+            hover_key = (col, row, raw)
+            if getattr(self, "_last_hover_key", None) != hover_key:
+                self._last_hover_key = hover_key
+                if self.hover_sink is not None:
+                    # 直接 Python 调用，绕开 Signal.emit → SignalManager::qt_metacall
+                    # → assignCheckCallable → deferredDeleteQObject 的 C++ 递归环。
+                    self.hover_sink(col, row, raw)
+                else:
+                    self.hoverCell.emit(col, row, raw)
             if (inside and event.buttons() & Qt.LeftButton
                     and not (event.modifiers() & Qt.AltModifier)
                     and self.object_mode == "brush"):

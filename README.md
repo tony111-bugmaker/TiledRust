@@ -82,7 +82,7 @@ examples/     验证截图与演示脚本
 mobile/       手机版源码（Capacitor + Android SAF），src/ 为前端核心
 logo/         软件 logo 生成脚本与各尺寸图片
 tools/        辅助脚本与 Inno Setup 简体中文语言包
-发行版/        Windows 安装包（当前 v1.0.4）
+发行版/        Windows 安装包（当前 v1.0.5）
 制作安装包.iss / 铁锈地图编辑器_发行版.spec / 打包发行版.bat
 ```
 

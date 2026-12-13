@@ -1,10 +1,10 @@
 ; 铁锈地图编辑器 —— 中文安装包编译脚本（Inno Setup 6）
 ; 编译命令：
 ;   "<ISCC.exe路径>" "制作安装包.iss"
-; 产物：发行版\铁锈地图编辑器_安装包_v1.0.4.exe
+; 产物：发行版\铁锈地图编辑器_安装包_v1.0.5.exe
 
 #define MyAppName "铁锈地图编辑器"
-#define MyAppVersion "1.0.4"
+#define MyAppVersion "1.0.5"
 #define MyAppPublisher "TiledRust"
 #define MyAppExeName "铁锈地图编辑器.exe"
 #define MyAppURL "https://github.com/tony111-bugmaker/TiledRust"

@@ -13,7 +13,7 @@
 """
 from __future__ import annotations
 
-from PySide6.QtCore import QPointF, QRectF, QSize, Qt, Signal
+from PySide6.QtCore import QPointF, QRectF, QSignalBlocker, QSize, Qt, Signal
 from PySide6.QtGui import (
     QAction, QActionGroup, QBrush, QColor, QCursor, QFont, QIcon, QKeySequence,
     QPainter, QPainterPath, QPen, QPixmap, QPolygonF,
@@ -415,11 +415,18 @@ class ObjectToolBar(QToolBar):
         self.set_ruler_controls_visible(False)
 
     def set_ruler_controls_visible(self, visible: bool):
-        """分段标签 + 输入框只在标尺工具下出现，其余工具隐藏。"""
+        """分段标签 + 输入框只在标尺工具下出现，其余工具隐藏。
+
+        ``QWidgetAction`` 的 setVisible 会重建它托管的 widget（Qt 内部
+        deleteLater → deferredDeleteQObject，崩溃转储里反复出现的那一帧）。
+        切工具时这个方法每次都调，绝大多数时候值没变；先比对再设置，
+        避免无谓的控件删建回灌。
+        """
+        target = bool(visible)
         for action in (getattr(self, "_ruler_label_action", None),
                        getattr(self, "_ruler_spin_action", None)):
-            if action is not None:
-                action.setVisible(bool(visible))
+            if action is not None and action.isVisible() != target:
+                action.setVisible(target)
 
     def segments(self) -> int:
         spin = getattr(self, "_segments_spin", None)
@@ -516,11 +523,21 @@ class ObjectToolBar(QToolBar):
         return "brush"
 
     def select_tool(self, tid: str) -> None:
-        """同步选中态；不触发 toolChanged（由 MainWindow 统一切换状态）。"""
+        """同步选中态；不触发 toolChanged（由 MainWindow 统一切换状态）。
+
+        ``QActionGroup`` 互斥：setChecked(True) 会把旧 action 置 False，两者
+        都发 ``triggered`` → ``toolChanged`` → MainWindow._set_object_tool →
+        又调本方法，形成环。这里只隔断本对象发出的 toolChanged（输出端），
+        action / group 照常工作，互斥态仍正确。QSignalBlocker 自动恢复旧态。
+        """
         action = self.actions_by_id.get(canonical_tool_id(tid))
         if action is None or action.isChecked():
             return
-        action.setChecked(True)
+        blocker = QSignalBlocker(self)
+        try:
+            action.setChecked(True)
+        finally:
+            del blocker
         self.set_hint(tid)
 
     def set_hint(self, tid: str) -> None:

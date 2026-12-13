@@ -160,8 +160,13 @@ class ValueCombo(NoWheelComboBox):
         self.currentIndexChanged.connect(self._on_index_changed)
 
     def _on_index_changed(self, _i):
+        # 顺序关键：先发 textEdited（让当前行的中文释义更新），再发
+        # editingFinished。后者会写盘并触发面板重建，旧行的 vhint 随即脱离
+        # 父级；若反过来，随后的 textEdited 会打到无 parent 的旧 QLabel，
+        # setVisible(True) 把它当顶层窗显示 → 幽灵空窗（切换地图模式必现）。
+        value = str(self.itemData(_i) or "")
+        self.textEdited.emit(value)
         self.editingFinished.emit()
-        self.textEdited.emit(str(self.itemData(_i) or ""))
 
     def _shown_text(self) -> str:
         if self._editable:
@@ -528,6 +533,17 @@ def _split_list(text: str) -> list[str]:
     return [p for p in re.split(r"[,，、]", str(text or "")) if p.strip()]
 
 
+def _set_hint_visible(label, text: str) -> None:
+    """只给已挂父级的释义 label 改可见性。
+
+    切换地图模式时 editingFinished 会写盘并重建整个属性面板；旧行仍持有的
+    label 在重建后 parent() 为 None，此时 setVisible(True) 会被 Qt 当成
+    顶层窗口显示，留下带系统标题栏的幽灵空窗。
+    """
+    if label is not None and label.parent() is not None:
+        label.setVisible(bool(text))
+
+
 def describe_value(key: str, value) -> str:
     """属性值的中文释义；数字 / 十六进制颜色不翻译。"""
     text = str(value or "").strip()
@@ -577,6 +593,13 @@ def _clear_layout(layout):
 
     只调用 deleteLater() 的话，旧控件在下一次事件循环前仍参与布局与绘制，
     重新渲染时会被拉伸成横条叠在新控件上（看起来像红色边框 / 重复标签）。
+
+    销毁前必须 blockSignals：QComboBox 等控件在析构 / setParent(None) 时会
+    发 currentIndexChanged、editingFinished 等信号。这些信号连着属性面板的
+    提交槽 → 写盘 → 撤销栈 → 画布刷新 → 面板重建 → 再次 _clear_layout，
+    形成 Qt/Python 互调环；实测栈溢出（0xc00000fd，崩溃点正是
+    deferredDeleteQObject）。blockSignals 在输出端隔断，符合 Qt 社区对
+    「程序化销毁控件」的标准做法，不是在槽里做重入守卫。
     """
     while layout.count():
         item = layout.takeAt(0)
@@ -587,6 +610,9 @@ def _clear_layout(layout):
             # 关闭的系统标题栏（无标题 → 没有任何文字），一闪而过。
             # 先隐藏，摘下来时就是不可见的顶层窗，不会再闪。
             widget.hide()
+            # 先阻断信号再摘父级 / 排队销毁；保持阻断直到 Qt 真正删除它。
+            # 这些控件即将销毁，不会再被复用，不需要恢复原状态。
+            widget.blockSignals(True)
             widget.setParent(None)
             widget.deleteLater()
             continue
@@ -680,6 +706,8 @@ class TriggerInspector(QWidget):
 
     def clear(self):
         """清空当前节点显示（refresh 会短暂触发空选中）。"""
+        if self._loading:
+            return
         self.obj = None
         self.node = None
         self.edges = []
@@ -692,6 +720,11 @@ class TriggerInspector(QWidget):
 
     def show_node(self, node, edges=None, layer=None):
         """node 需带 .obj / .tid；edges 由 Dock 反推好；layer 为所属对象层。"""
+        # 渲染期间若控件销毁信号又绕回这里（写盘 → 撤销栈 → 画布刷新 →
+        # 面板重建），直接丢弃这次重入请求：当前渲染完成后 Dock 会拿到
+        # 最新状态再统一刷新一次。与 _clear_layout 的 blockSignals 双保险。
+        if self._loading:
+            return
         self.node = node
         self.obj = getattr(node, "obj", None)
         self.edges = list(edges or [])
@@ -928,7 +961,7 @@ class TriggerInspector(QWidget):
         edit.textEdited.connect(
             lambda text, k=key, l=vhint: (
                 l.setText(describe_value(k, text)),
-                l.setVisible(bool(describe_value(k, text)))))
+                _set_hint_visible(l, describe_value(k, text))))
         self._prop_rows.append((key, edit, vhint))
 
     def _add_multiline_prop_row(self, key: str, value: str):
@@ -1066,7 +1099,7 @@ class TriggerInspector(QWidget):
         def _refresh_hint():
             text = self._weight_hint(edit.text())
             vhint.setText(text)
-            vhint.setVisible(bool(text))
+            _set_hint_visible(vhint, text)
 
         edit.textEdited.connect(lambda _t: _refresh_hint())
 
@@ -1159,7 +1192,7 @@ class TriggerInspector(QWidget):
         def _refresh_hint():
             text = describe_value(key, edit.text())
             vhint.setText(text)
-            vhint.setVisible(bool(text))
+            _set_hint_visible(vhint, text)
 
         edit.textEdited.connect(lambda _t: _refresh_hint())
 

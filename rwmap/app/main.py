@@ -1,6 +1,7 @@
 """应用生命周期。支持 --no-sample（不自动打开示例）与 --probe（无 GUI 跑探针）。"""
 from __future__ import annotations
 
+import faulthandler
 import sys
 import traceback
 from pathlib import Path
@@ -35,7 +36,28 @@ def _map_from_argv(argv: list[str]) -> Path | None:
     return None
 
 
+def _enable_crash_trace() -> None:
+    """把致命信号（含 0xc00000fd 栈溢出）的 Python 栈写入日志。
+
+    Windows 的 WER 报告只有 dll 偏移，看不到 Python 函数名；faulthandler
+    在解释器层直接 dump，能定位到触发递归的具体槽。文件每次启动覆写，
+    只保留最后一次崩溃现场，正常退出无副作用。
+    """
+    try:
+        from ..utils.log import LOG_DIR
+        path = Path(LOG_DIR) / "crash_traceback.log"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        handle = open(path, "w", encoding="utf-8", buffering=1)
+        faulthandler.enable(file=handle, all_threads=True)
+    except Exception:
+        try:
+            faulthandler.enable()
+        except Exception:
+            pass
+
+
 def main(argv: list[str] | None = None) -> int:
+    _enable_crash_trace()
     argv = list(sys.argv if argv is None else argv)
     if "--probe" in argv:
         from ..probe.probe_report import main as probe_main

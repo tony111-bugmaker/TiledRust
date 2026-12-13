@@ -83,6 +83,14 @@ class ObjectSelectionGroupTest(unittest.TestCase):
         self.w.scene.set_selected_objects([self.objs[0]])
         self.assertEqual(self.w._obj_selection_box(), QRectF(100, 100, 40, 20))
 
+    def test_single_selection_has_no_blue_frame(self):
+        self.w.scene.set_selected_objects([self.objs[0]])
+        self.assertFalse(self.w.scene._obj_sel_box._show_frame)
+
+    def test_multi_selection_has_blue_frame(self):
+        self.w.scene.set_selected_objects(self.objs)
+        self.assertTrue(self.w.scene._obj_sel_box._show_frame)
+
     def test_clear_selection_hides_box(self):
         self.w.scene.set_selected_objects(self.objs)
         self.w.scene.set_selected_objects([])

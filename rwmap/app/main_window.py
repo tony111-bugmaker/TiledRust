@@ -45,9 +45,9 @@ from ..utils.bezier import (
 from ..utils.paths import as_path
 from ..view import MapScene, MapView
 from ..widgets import (
-    LayersDock, ObjectToolBar, PanelSettingsDialog, ProbeWindow,
-    PropertiesDock, TilesetPropsDock, TilesetTilePropsDock, TilesetsDock,
-    TriggerGraphDock, install_dock_tab_detach,
+    LayersDock, ObjectEditorDock, ObjectToolBar, PanelSettingsDialog,
+    ProbeWindow, PropertiesDock, TilesetPropsDock, TilesetTilePropsDock,
+    TilesetsDock, TriggerGraphDock, install_dock_tab_detach,
 )
 from ..widgets.minimap import MiniMapDock
 from ..widgets.new_tileset_dialog import NewTilesetDialog
@@ -245,6 +245,8 @@ class MainWindow(LocalServiceActionsMixin, QMainWindow):
         # 旧的「Triggers / 对象」树已移除：触发器统一在只读节点图里查看，
         # 而节点图默认隐藏、由「设置 → 触发器节点图」以独立窗口打开。
         self.trigger_graph_dock = TriggerGraphDock(self)
+        # 对象编辑：独立常驻面板，复用节点图右侧 Inspector，不必打开节点图窗口。
+        self.object_editor_dock = ObjectEditorDock(self)
         self.minimap_dock = MiniMapDock(self)
         # 图集设置：常驻停靠面板（仿 RPG Maker 右侧属性面板），切图集标签即同步，
         # 不再以弹窗形式出现。注册进 panel_layout.PANEL_SPECS 后才参与默认布局。
@@ -643,8 +645,9 @@ class MainWindow(LocalServiceActionsMixin, QMainWindow):
     def _apply_default_layout(self):
         """默认面板尺寸：左列窄、右列窄，画布尽量宽；右列三层垂直堆叠。"""
         self.resizeDocks(
-            [self.layers_dock, self.properties_dock, self.tilesets_dock],
-            [300, 300, 230], Qt.Vertical)
+            [self.layers_dock, self.properties_dock, self.object_editor_dock,
+             self.tilesets_dock],
+            [240, 220, 300, 210], Qt.Vertical)
 
     # ---------------- 视图菜单 ----------------
     def _build_views_toolbars_menu(self):
@@ -896,7 +899,9 @@ class MainWindow(LocalServiceActionsMixin, QMainWindow):
         self.view.cellPressed.connect(self._on_press)
         self.view.cellMoved.connect(self._on_move)
         self.view.cellReleased.connect(self._on_release)
-        self.view.hoverCell.connect(self._on_hover)
+        # hover 走直接 Python 回调，绕开 Qt 信号分发的 C++ 递归环（详见 map_view
+        # 里 hover_sink 的注释）。不再用 hoverCell.connect，否则会双重调用。
+        self.view.hover_sink = self._on_hover
         self.view.pickRequested.connect(self._pick_gid)
         # 右键：拖动抓区域作图章 / 单击拾取单格
         self.view.regionCaptureRequested.connect(self._capture_region)
@@ -911,9 +916,10 @@ class MainWindow(LocalServiceActionsMixin, QMainWindow):
         self.view.objectToolDoubleClicked.connect(self._on_object_tool_double_click)
         self.view.objectToolCancelled.connect(self._cancel_object_tool)
         self.view.objectHover.connect(self._on_object_hover)
-        # 选中变化 → 刷新 4 个变换按钮的启用态
+        # 选中变化 → 刷新 4 个变换按钮的启用态 + 独立「对象编辑」面板
         self.scene.objectSelectionChanged.connect(
-            lambda _objs: self._refresh_transform_actions())
+            lambda objs: (self._refresh_transform_actions(),
+                          self.object_editor_dock.show_objects(objs)))
         # 钢笔右键序列（其余对象工具收到后由 handler 首行直接忽略）
         self.view.objectToolRightPressed.connect(self._pen_right_press)
         self.view.objectToolRightMoved.connect(self._pen_right_move)
@@ -1222,7 +1228,8 @@ class MainWindow(LocalServiceActionsMixin, QMainWindow):
         # 切回地图文档：恢复地图专属面板与中央地图页。
         # 图集设置面板只在「图集任务」里出现，切回地图时隐藏。
         for dock in (self.layers_dock, self.tilesets_dock,
-                     self.object_toolbar, self.minimap_dock, self.properties_dock):
+                     self.object_toolbar, self.minimap_dock, self.properties_dock,
+                     self.object_editor_dock):
             dock.show()
         self.tileset_props_dock.hide()
         self.tileset_tile_props_dock.hide()
@@ -1258,6 +1265,9 @@ class MainWindow(LocalServiceActionsMixin, QMainWindow):
         self.properties_dock.set_document(doc)
         self.trigger_graph_dock.set_document(
             doc, self.state.undo_stack, self._refresh_objects)
+        self.object_editor_dock.set_document(
+            doc, self.state.undo_stack, self._refresh_objects)
+        self.object_editor_dock.show_objects(self.scene.selected_objects)
         self.object_toolbar.set_document(doc)
         # 切文档后当前层回到瓦片层：整排对象工具连同变换 4 键一起回暗。
         self.object_toolbar.set_object_layer_active(
@@ -1354,7 +1364,8 @@ class MainWindow(LocalServiceActionsMixin, QMainWindow):
         """图集标签：隐藏地图专属面板，中央切到只读图集 + 每瓦片属性编辑器。"""
         tdoc = self.state.tileset_doc
         for dock in (self.layers_dock, self.tilesets_dock,
-                     self.object_toolbar, self.minimap_dock, self.properties_dock):
+                     self.object_toolbar, self.minimap_dock, self.properties_dock,
+                     self.object_editor_dock):
             dock.hide()
         self._central_stack.setCurrentIndex(self._tileset_page)
         self._tileset_editor.set_tileset(tdoc.tileset, tdoc, self.state.undo_stack)
@@ -2197,9 +2208,15 @@ class MainWindow(LocalServiceActionsMixin, QMainWindow):
             self._cancel_fill_preview()
 
         name = layer.name if layer is not None else "-"
-        self.statusBar().showMessage(
+        hover_msg = (
             f"({col}, {row})  gid={raw}  层={name}  笔刷={self.state.brush_gid}"
         )
+        # 同文本不重复 setText：statusBar 内部是 QLabel，每次 setText 都走
+        # Qt 元对象属性赋值（崩溃转储里的 assignCheckCallable）。hover 每帧
+        # 刷同一句话是纯浪费，也是把 Qt 信号环喂大的入口。
+        if getattr(self, "_last_hover_msg", None) != hover_msg:
+            self._last_hover_msg = hover_msg
+            self.statusBar().showMessage(hover_msg)
 
     # ---------------- Tiled 风格「插入对象」工具 ----------------
     _TOOL_TIPS = {
@@ -2232,6 +2249,9 @@ class MainWindow(LocalServiceActionsMixin, QMainWindow):
         # 「框选 M」与「选择对象 S」已合并：旧 id 一律落到同一个状态机，
         # 旧测试 / 探针调用 _set_object_tool("tileselect") 也照常工作。
         self._cancel_fill_preview()
+        # 切工具后强制下一次 hover 重算预览：否则鼠标停在原格不动时
+        # (col,row,raw) key 不变，新工具的图章/光标虚影不会刷新。
+        self.view._last_hover_key = None
         tid = canonical_tool_id(tid)
         if tid == "fill" and not isinstance(self.state.current_layer, TileLayer):
             # 对象层没有 cells/index/in_bounds；不切工具、不取消当前操作。

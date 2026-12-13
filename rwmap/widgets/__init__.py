@@ -5,6 +5,7 @@ from .tileset_settings_dock import TilesetPropsDock, TilesetTilePropsDock
 from .properties_dock import PropertiesDock
 from .triggers_dock import TriggersDock  # 兼容旧代码；主窗口已不再装配此面板
 from .trigger_graph_dock import TriggerGraphDock
+from .object_editor_dock import ObjectEditorDock
 from .object_toolbar import ObjectToolBar
 from .probe_window import ProbeWindow
 from .panel_settings_dialog import PanelSettingsDialog
@@ -20,7 +21,8 @@ from .dock_overlap import install_dock_tab_detach, overlap_panels
 __all__ = [
     "LayersDock", "TilesetsDock", "TilesetPropsDock", "TilesetTilePropsDock",
     "PropertiesDock",
-    "TriggersDock", "TriggerGraphDock", "ProbeWindow", "ObjectToolBar",
+    "TriggersDock", "TriggerGraphDock", "ObjectEditorDock", "ProbeWindow",
+    "ObjectToolBar",
     "PanelSettingsDialog", "ResizeMapDialog", "NewMapDialog", "UnitGalleryDialog",
     "DockTitleBar", "install_title_bar", "install_dock_border", "apply_panel_theme",
     "native_dock_icons", "install_dock_tab_detach", "overlap_panels",

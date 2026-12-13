@@ -225,6 +225,62 @@ def label_sprite(text: str, font: QFont | None = None,
     return got
 _GROUP_FONT.setBold(True)
 
+
+@lru_cache(maxsize=128)
+def text_font(family: str, size: int, bold: bool, italic: bool,
+              underline: bool, strikeout: bool) -> QFont:
+    """文字对象字体：字号即屏幕像素；只在工作线程外调用（避免碰字体库）。"""
+    font = QFont(family)
+    font.setPixelSize(max(1, int(size)))
+    font.setBold(bold)
+    font.setItalic(italic)
+    font.setUnderline(underline)
+    font.setStrikeOut(strikeout)
+    return font
+
+
+def text_style_flags(style: dict, *, allow_overflow: bool = True) -> int:
+    flags = (_HALIGN.get(style["halign"], Qt.AlignLeft)
+             | _VALIGN.get(style["valign"], Qt.AlignTop))
+    if style["wrap"] in ("1", "true", "True"):
+        flags |= Qt.TextWordWrap
+    if allow_overflow:
+        # 正文按 mapText 显示：文字框只是编辑用的框，字体大 / 内容长时
+        # 必须能溢出框继续画，不能被裁掉。
+        flags |= Qt.TextDontClip
+    return flags
+
+
+def text_color(style: dict) -> QColor:
+    color = QColor(style["color"])
+    return color if color.isValid() else QColor("#000000")
+
+
+def draw_text_object(painter, obj, scene_rect: QRectF, world: QTransform) -> None:
+    """在设备坐标绘制文字正文，字号恒为屏幕像素（铁锈 mapText 行为）。"""
+    style = obj.text_attr
+    try:
+        size = max(1, int(float(style["pixelsize"])))
+    except (ValueError, TypeError):
+        size = 16
+    truth = lambda key: style[key] in ("1", "true", "True")
+    font = text_font(style["fontfamily"], size,
+                     truth("bold"), truth("italic"),
+                     truth("underline"), truth("strikeout"))
+
+    # world 把场景→设备；临时清掉视图变换，在设备坐标按像素绘制，
+    # 使字号/内边距/换行宽度全部按屏幕像素解释，不随视图缩放变化。
+    rect = world.mapRect(scene_rect).adjusted(2, 1, -2, -1)
+    if rect.isEmpty():
+        return
+    painter.save()
+    painter.setTransform(QTransform())
+    painter.setFont(font)
+    painter.setPen(text_color(style))
+    painter.drawText(rect, text_style_flags(style), obj.text)
+    painter.restore()
+
+
 # 纯黄色双向箭头，屏幕固定尺寸；放大到第九轮 9px 的 1.5 倍。
 HANDLE_NAMES = ("nw", "n", "ne", "e", "se", "s", "sw", "w")
 HANDLE_VIEW_SIZE = 13.5
@@ -509,29 +565,13 @@ def _paint_object_pure(painter, obj, doc, *, is_selected: bool = False,
                 painter.drawRect(rect)
                 painter.drawText(rect, Qt.AlignCenter, "图片缺失")
     elif shape == "text":
+        # 文字内容不烘焙进缓存：游戏里 mapText 的字号是屏幕像素、不随地图
+        # 缩放改变，烘焙进 QImage 会跟着视图一起放大缩小。这里只画背景框，
+        # 正文由 paint() 的 _paint_text_contents() 在设备坐标按固定字号绘制。
         style = obj.text_attr
         painter.fillRect(rect, QColor(255, 248, 205, 210))
         if not no_border:
             painter.drawRect(rect)
-        font = QFont(style["fontfamily"])
-        try:
-            font.setPixelSize(max(1, int(float(style["pixelsize"]))))
-        except (ValueError, TypeError):
-            font.setPixelSize(16)
-        font.setBold(style["bold"] in ("1", "true", "True"))
-        font.setItalic(style["italic"] in ("1", "true", "True"))
-        font.setUnderline(style["underline"] in ("1", "true", "True"))
-        font.setStrikeOut(style["strikeout"] in ("1", "true", "True"))
-        painter.setFont(font)
-        color = QColor(style["color"])
-        if not color.isValid():
-            color = QColor("#000000")
-        painter.setPen(color)
-        flags = (_HALIGN.get(style["halign"], Qt.AlignLeft)
-                 | _VALIGN.get(style["valign"], Qt.AlignTop))
-        if style["wrap"] in ("1", "true", "True"):
-            flags |= Qt.TextWordWrap
-        painter.drawText(rect.adjusted(2, 1, -2, -1), flags, obj.text)
     elif not no_border:  # rect
         painter.drawRect(rect)
 
@@ -1347,6 +1387,13 @@ class ObjectLayerItem(QGraphicsItem):
         if self._index_dirty:
             self._rebuild_index()
         candidates = self._candidates(visible)
+        # 文字正文统一走覆盖层；预览对象不在 candidates 里，单独并入。
+        # 与名称标签不同，正文恒屏幕字号，低缩放也照常显示。
+        text_objs = [o for o in candidates
+                     if getattr(o, "visible", True) and o.shape == "text"]
+        if (self.preview is not None and self.preview.shape == "text"
+                and (not cull or self._obj_bounds(self.preview).intersects(visible))):
+            text_objs.append(self.preview)
         # 缩得太小时文字不足 8px：既看不清，drawText 又占整帧大头。
         show_labels = self.show_names and self._scale >= _LABEL_MIN_SCALE
 
@@ -1383,6 +1430,7 @@ class ObjectLayerItem(QGraphicsItem):
                 self._paint_tile_cache(painter, visible, show_labels)
             self._paint_group_frames(painter, group_boxes)
             self._paint_object_labels(painter, candidates, visible, show_labels)
+            self._paint_text_contents(painter, text_objs, visible)
             self._paint_group_labels(painter, group_boxes, show_labels)
             return
 
@@ -1409,6 +1457,7 @@ class ObjectLayerItem(QGraphicsItem):
                     self._paint_object(painter, self.preview, False, preview=True)
             self._paint_group_frames(painter, group_boxes)
             self._paint_object_labels(painter, candidates, visible, show_labels)
+            self._paint_text_contents(painter, text_objs, visible)
             self._paint_group_labels(painter, group_boxes, show_labels)
             return
 
@@ -1425,7 +1474,26 @@ class ObjectLayerItem(QGraphicsItem):
             if not cull or self._obj_bounds(self.preview).intersects(visible):
                 self._paint_object(painter, self.preview, False, preview=True)
         self._paint_object_labels(painter, candidates, visible, show_labels)
+        self._paint_text_contents(painter, text_objs, visible)
         self._paint_group_labels(painter, group_boxes, show_labels)
+
+    def _paint_text_contents(self, painter, objs, visible: QRectF):
+        """每帧在设备坐标绘制文字正文——恒屏幕字号，不受缓存/缩放影响。
+
+        与名称标签不同：游戏里 mapText 的字号是 textSize（屏幕像素），
+        地图缩放时字大小不变；因此正文不能烘焙进随视图缩放的 QImage 缓存。
+        """
+        if not objs:
+            return
+        world = painter.worldTransform()
+        tw, th = self.doc.tile_w, self.doc.tile_h
+        for obj in objs:
+            if obj.shape != "text" or not obj.text:
+                continue
+            r = object_rect(obj, tw, th)
+            if not visible.isEmpty() and not r.intersects(visible):
+                continue
+            draw_text_object(painter, obj, r, world)
 
     def _paint_object_labels(self, painter, objs, visible: QRectF,
                              show_labels: bool):

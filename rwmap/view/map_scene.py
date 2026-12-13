@@ -59,6 +59,9 @@ class ObjectSelectionBoxItem(QGraphicsRectItem):
         self.setZValue(2001)
         self._scale = 1.0
         self._show_handles = True
+        # 单选时不画浅蓝虚线框 / 淡蓝填充，只留黄色箭头（对象自身已有黄框）；
+        # 多选时才用蓝框表达「这是一整组」。
+        self._show_frame = True
         self.setFlag(QGraphicsItem.ItemUsesExtendedStyleOption, True)
 
     def set_view_scale(self, scale: float):
@@ -77,13 +80,24 @@ class ObjectSelectionBoxItem(QGraphicsRectItem):
         self._show_handles = value
         self.update()
 
+    def set_show_frame(self, enabled: bool):
+        """单选隐藏浅蓝框，多选显示；黄色箭头不受影响。"""
+        value = bool(enabled)
+        if value == self._show_frame:
+            return
+        self._show_frame = value
+        self.update()
+
     def boundingRect(self) -> QRectF:
         r = self.rect()
         pad = effective_handle_size(r, self._scale) * 2.2 + 6
         return r.adjusted(-pad, -pad, pad, pad)
 
     def paint(self, painter, option, widget=None):
-        super().paint(painter, option, widget)
+        # QGraphicsRectItem.paint 画的是浅蓝虚线框 + 淡蓝填充；单选时跳过，
+        # 只画 draw_selection 的黄色箭头，避免对象上再套一层蓝框。
+        if self._show_frame:
+            super().paint(painter, option, widget)
         r = self.rect()
         if r.isEmpty() or not self._show_handles:
             return
@@ -1075,6 +1089,7 @@ class MapScene(QGraphicsScene):
         show_handles = any(getattr(o, "shape", None) != "point"
                            for o in self._selected)
         self._obj_sel_box.set_show_handles(show_handles)
+        self._obj_sel_box.set_show_frame(len(self._selected) > 1)
         self._obj_sel_box.setRect(rect)
         # 复制粘贴时静态框会留在原对象上、与跟随鼠标的虚影形成两层框，隐藏它。
         self._obj_sel_box.setVisible(not self._paste_selection_hidden)

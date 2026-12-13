@@ -698,3 +698,50 @@ class MapModeSyncTest(unittest.TestCase):
         self.stack.undo()
         self.assertTrue(is_survival_map(self.doc))
         self.assertEqual(len(collect_wave_nodes(self.doc)), 1)
+
+
+class DestroySignalLoopTest(unittest.TestCase):
+    """回归：销毁旧控件时 signals 回灌导致 Qt/Python 互调栈溢出。"""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.app = QApplication.instance() or QApplication([])
+
+    def test_clear_layout_blocks_signals(self):
+        from rwmap.widgets.trigger_inspector import _clear_layout
+        from PySide6.QtWidgets import QVBoxLayout, QWidget
+
+        host = QWidget()
+        layout = QVBoxLayout(host)
+        combo = QComboBox()
+        combo.addItem("a", "a")
+        combo.addItem("b", "b")
+        combo.setCurrentIndex(0)
+        layout.addWidget(combo)
+
+        fired = []
+        combo.currentIndexChanged.connect(lambda _i: fired.append("changed"))
+        _clear_layout(layout)
+        # 模拟析构期间的 index 变化：不应回灌到 Python 槽
+        combo.setCurrentIndex(1)
+        self.assertEqual(fired, [])
+        self.assertTrue(combo.signalsBlocked())
+
+    def test_show_node_ignores_reentry_while_loading(self):
+        from rwmap.widgets.trigger_inspector import TriggerInspector
+
+        ins = TriggerInspector()
+        ins._loading = True
+        ins.obj = None
+        ins.node = None
+        ins.show_node(object())
+        self.assertIsNone(ins.obj)   # 重入被丢弃，没有覆盖当前状态
+
+    def test_clear_ignores_reentry_while_loading(self):
+        from rwmap.widgets.trigger_inspector import TriggerInspector
+
+        ins = TriggerInspector()
+        ins._loading = True
+        ins.obj = object()
+        ins.clear()
+        self.assertIsNotNone(ins.obj)   # 渲染中不被中途清空
