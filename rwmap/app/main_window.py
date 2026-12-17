@@ -29,6 +29,7 @@ from ..document.map_object import SHAPE_LABELS, MapObject, object_uid
 from ..document.tileset_document import TilesetDocument
 from ..io.template_reader import read_template_object
 from ..widgets.copy_group_dialog import ask_copy_group_name
+from ..rw import game_decor
 from ..rw.automapping import AutoMapper, normalize_marker_gid
 from ..rw.exporter import export_map
 from ..rw.rwmod_pack import pack_rwmod
@@ -2628,10 +2629,10 @@ class MainWindow(LocalServiceActionsMixin, QMainWindow):
         obj = MapObject(object_id=self._new_object_id(),
                         name=SHAPE_LABELS.get(kind, kind), shape=kind,
                         x=left, y=top, width=w, height=h, **extra)
-        # 文字在游戏里是 mapText 触发器的 text 属性；插入时就把内容同步进属性包，
-        # 之后无论从「文字内容」字段还是属性面板改，写盘都能拿到最新值。
+        # 文字在游戏里是 mapText 触发器；插入时把内容 / 颜色 / 字号全部同步进
+        # 属性包，对象编辑面板可直接改，画布也按同一份数据渲染。
         if kind == "text":
-            obj.properties.set("text", obj.text)
+            game_decor.apply_text_object(obj)
         self._commit_new_object(layer, obj,
                                 f"插入{SHAPE_LABELS.get(kind, kind)}")
 

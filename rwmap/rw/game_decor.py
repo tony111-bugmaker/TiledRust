@@ -119,6 +119,78 @@ def restore_text_from_props(obj) -> None:
     obj.text_style = style
 
 
+# 编辑器里「地图文字」类型的完整字段：属性包是唯一数据源，画布读 obj.text /
+# obj.text_style。两条编辑入口（插入文字、把对象类型改成 mapText）都走这里，
+# 避免只改了一边导致「属性面板有颜色 / 字号，地图却不变」。
+TEXT_PROP_DEFAULTS = {
+    "text": "文字",
+    "textColor": "#000000",
+    "textSize": "16",
+    "showOnMap": "true",
+}
+_TEXT_STYLE_BASE = {
+    "fontfamily": "sans-serif", "pixelsize": "16", "wrap": "1",
+    "color": "#000000", "bold": "1",
+    "halign": "center", "valign": "center",
+}
+
+
+def sync_text_style_from_props(obj) -> None:
+    """属性包里的 text / textColor / textSize -> 画布渲染字段。
+
+    只同步渲染字段，不改 shape / type / 属性包；供属性面板编辑后调用。
+    """
+    if getattr(obj, "shape", "") != "text":
+        return
+    bag = obj.properties
+    obj.text = str(bag.get("text") or "")
+    style = dict(_TEXT_STYLE_BASE)
+    style.update({k: str(v) for k, v in (obj.text_style or {}).items()})
+    color = bag.get("textColor")
+    if color:
+        style["color"] = _rw_color(str(color))
+    size = bag.get("textSize")
+    if size:
+        style["pixelsize"] = str(size)
+    obj.text_style = style
+
+
+def apply_text_object(obj, *, default_text: str = "") -> None:
+    """把对象规范成编辑器里的「地图文字」：shape / type / 属性 / 渲染字段一次对齐。
+
+    * 新建文字对象：属性包带全 text / textColor / textSize / showOnMap，属性面板
+      可以直接改颜色与字号；
+    * 把普通对象类型改成 mapText：shape 改成 text，画布立刻按文字对象渲染，
+      写盘也会带上 game_decor 生成的 mapText 属性。
+    """
+    bag = obj.properties
+    values = {
+        "text": str(bag.get("text") or obj.text or default_text
+                    or TEXT_PROP_DEFAULTS["text"]),
+        "textColor": str(bag.get("textColor")
+                         or (obj.text_style or {}).get("color")
+                         or TEXT_PROP_DEFAULTS["textColor"]),
+        "textSize": str(bag.get("textSize")
+                        or (obj.text_style or {}).get("pixelsize")
+                        or TEXT_PROP_DEFAULTS["textSize"]),
+        "showOnMap": str(bag.get("showOnMap") or TEXT_PROP_DEFAULTS["showOnMap"]),
+    }
+    obj.shape = "text"
+    obj.type_ = TEXT_TRIGGER_TYPE
+    for key, value in values.items():
+        bag.set(key, value)
+    obj.text_style = dict(_TEXT_STYLE_BASE)
+    sync_text_style_from_props(obj)
+
+
+def clear_text_object(obj) -> None:
+    """从 mapText 类型切走：恢复普通矩形，避免画布还按文字对象画。"""
+    if getattr(obj, "shape", "") == "text":
+        obj.shape = "rect"
+    obj.text = ""
+    obj.text_style = {}
+
+
 # ---------------------------------------------------------------------------
 # 图片：内嵌图集贴图
 # ---------------------------------------------------------------------------

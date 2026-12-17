@@ -144,6 +144,41 @@ class GameDecorTest(unittest.TestCase):
         self.assertEqual(props.get("textColor"), "#ffcc00")
         self.assertEqual(props.get("textSize"), "14")
 
+    def test_apply_text_object_adds_all_props_and_renders_from_bag(self):
+        """新建 / 切类型到 mapText：颜色、字号、可见性全部进属性包，画布同源。"""
+        obj = MapObject(object_id=5, name="地图文字", shape="rect",
+                        x=40, y=40, width=160, height=40)
+        game_decor.apply_text_object(obj)
+        self.assertEqual(obj.shape, "text")
+        self.assertEqual(obj.type_, game_decor.TEXT_TRIGGER_TYPE)
+        for key in game_decor.TEXT_PROP_DEFAULTS:
+            self.assertIn(key, obj.properties)
+        self.assertEqual(obj.text, "文字")
+        self.assertEqual(obj.text_style["color"], "#000000")
+        self.assertEqual(obj.text_style["pixelsize"], "16")
+        # 属性面板改颜色 / 字号 -> 画布渲染字段同步（不写盘也生效）
+        obj.properties.set("text", "新内容")
+        obj.properties.set("textColor", "#00ffff")
+        obj.properties.set("textSize", "20")
+        game_decor.sync_text_style_from_props(obj)
+        self.assertEqual(obj.text, "新内容")
+        self.assertEqual(obj.text_style["color"], "#00ffff")
+        self.assertEqual(obj.text_style["pixelsize"], "20")
+        doc = make_doc(self.tmp, [obj])
+        self.save(doc)
+        props = props_of(object_nodes(root_of(self.out))[0])
+        self.assertEqual(props["text"], "新内容")
+        self.assertEqual(props["textColor"], "#00ffff")
+        self.assertEqual(props["textSize"], "20")
+
+    def test_clear_text_object_restores_rect(self):
+        """从文字类型切走后画布不再按文字对象绘制。"""
+        obj = text_obj()
+        game_decor.clear_text_object(obj)
+        self.assertEqual(obj.shape, "rect")
+        self.assertEqual(obj.text, "")
+        self.assertEqual(obj.text_style, {})
+
     def test_text_falls_back_to_obj_text(self):
         """属性包里没有 text（例如旧工程读入）时用 obj.text。"""
         doc = make_doc(self.tmp, [text_obj("旧工程文字")])

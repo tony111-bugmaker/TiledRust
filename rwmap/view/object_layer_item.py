@@ -242,8 +242,9 @@ def text_font(family: str, size: int, bold: bool, italic: bool,
 def text_style_flags(style: dict, *, allow_overflow: bool = True) -> int:
     flags = (_HALIGN.get(style["halign"], Qt.AlignLeft)
              | _VALIGN.get(style["valign"], Qt.AlignTop))
-    if style["wrap"] in ("1", "true", "True"):
-        flags |= Qt.TextWordWrap
+    # 不加 Qt.TextWordWrap：文字框宽度随地图缩放变化，自动折行会让同一段
+    # 文字在不同缩放下排版不同；框比单个字还窄时每个字各占一行，看着像竖排。
+    # 铁锈游戏的 mapText 也不按框自动折行，只认文本里的手动换行 \n。
     if allow_overflow:
         # 正文按 mapText 显示：文字框只是编辑用的框，字体大 / 内容长时
         # 必须能溢出框继续画，不能被裁掉。

@@ -111,6 +111,17 @@ class DictionaryTest(unittest.TestCase):
                          properties=PropertyBag())
         self.assertEqual(effective_type(bare), "")
 
+    def test_text_shape_classified_as_map_text(self):
+        """文字对象（shape=text，type 可能为空）归为地图文字类型。"""
+        text = MapObject(object_id=11, name="文字", shape="text",
+                         properties=PropertyBag(values={"text": "标注"}))
+        self.assertEqual(effective_type(text), "mapText")
+        self.assertEqual(type_props(effective_type(text)),
+                         ("text", "textColor", "textSize", "showOnMap"))
+        # 普通矩形仍是未分类
+        plain = MapObject(object_id=12, shape="rect", properties=PropertyBag())
+        self.assertEqual(effective_type(plain), "")
+
     def test_attack_point_type_recognized_from_name(self):
         """进攻点：类型字典有该分类；空 type + name=attack_point 能识别。"""
         from rwmap.document.properties import PropertyBag
@@ -203,6 +214,31 @@ class InspectorTest(unittest.TestCase):
         self.ins.show_node(self.ins.node)
         QApplication.processEvents()
         self.assertEqual(self.ins.f_type.currentData(), ATTACK_POINT_TYPE)
+
+    def test_switch_to_map_text_turns_object_into_text(self):
+        """普通对象类型改成地图文字：shape/属性/渲染字段一起切换，可撤销。"""
+        obj = self._obj()
+        self.assertEqual(obj.shape, "rect")
+        self.ins.f_type.setCurrentIndex(self.ins.f_type.findData("mapText"))
+        QApplication.processEvents()
+        obj = self._obj()
+        self.assertEqual(obj.type_, "mapText")
+        self.assertEqual(obj.shape, "text")
+        self.assertEqual(obj.text, "文字")
+        for key in ("text", "textColor", "textSize", "showOnMap"):
+            self.assertIn(key, obj.properties)
+        self.assertEqual(obj.text_style["color"], "#000000")
+        # 属性面板改字号 -> 画布渲染字段同步
+        rows = {k: e for k, e, _ in self.ins._prop_rows}
+        rows["textSize"].setText("24")
+        rows["textSize"].editingFinished.emit()
+        QApplication.processEvents()
+        self.assertEqual(self._obj().text_style["pixelsize"], "24")
+        # 切走类型后恢复普通矩形，画布不再画文字
+        self.ins.f_type.setCurrentIndex(self.ins.f_type.findData("point"))
+        QApplication.processEvents()
+        self.assertEqual(self._obj().shape, "rect")
+        self.assertEqual(self._obj().text, "")
 
     def test_type_combo_and_prop_rows_are_chinese(self):
         # 18 个原有类型 + mapUnit + attackPoint + 「未分类」空项

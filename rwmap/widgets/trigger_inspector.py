@@ -35,7 +35,7 @@ from PySide6.QtWidgets import (
     QStyledItemDelegate, QVBoxLayout, QWidget,
 )
 
-from ..rw import unit_names
+from ..rw import game_decor, unit_names
 from ..theme import ASH, INK, TEXT, TEXT_DIM
 
 # ---------------------------------------------------------------- 主题
@@ -357,6 +357,11 @@ def effective_type(obj) -> str:
     # 进攻点：TMX 里 type 为空、name 固定 attack_point（游戏按名字识别）
     if not t and (getattr(obj, "name", "") or "") == ATTACK_POINT_NAME:
         return ATTACK_POINT_TYPE
+    # 文字对象：shape=text 一律归为「地图文字」。插入文字时 type 留空，
+    # 写盘由 game_decor 翻译成 mapText；离开这个类型时 shape 会还原成 rect，
+    # 所以这里只看 shape 不会把普通对象误判。
+    if getattr(obj, "shape", "") == "text":
+        return game_decor.TEXT_TRIGGER_TYPE
     return t
 
 COMMON_PROPS = (
@@ -1411,8 +1416,16 @@ class TriggerInspector(QWidget):
             return
         value = (unit_names.normalize_spawn_units(text)
                  if key in ("unitType", "spawnUnits") else text)
-        self._edit(lambda o, kk=key, vv=value: o.properties.set(kk, vv),
-                   f"修改属性 {key}")
+
+        def mutate(o, kk=key, vv=value):
+            o.properties.set(kk, vv)
+            # 文字对象的属性包是画布渲染的唯一数据源：改完同步 obj.text /
+            # text_style，地图即时按新的内容 / 颜色 / 字号重画。
+            if (getattr(o, "shape", "") == "text"
+                    and kk in ("text", "textColor", "textSize")):
+                game_decor.sync_text_style_from_props(o)
+
+        self._edit(mutate, f"修改属性 {key}")
 
     def _is_map_info_object(self) -> bool:
         return str(getattr(self.obj, "name", "") or "").strip().lower() == "map_info"
@@ -1479,9 +1492,12 @@ class TriggerInspector(QWidget):
             return
         new_type = self.f_type.currentData()
         old_type = self.obj.type_ or ""
+        old_effective = effective_type(self.obj)
         # new_type 允许是空串（「地图初始单位」在 TMX 里 type 为空），
-        # 只有 QComboBox 未选中返回 None 时才跳过。
-        if new_type is None or new_type == old_type:
+        # 只有 QComboBox 未选中返回 None 时才跳过。文字对象的 type 可能留空，
+        # 但 effective_type 已按 shape 归为 mapText：此时选「未分类」也必须生效，
+        # 否则 shape=text 永远清不掉。
+        if new_type is None or (new_type == old_type and new_type == old_effective):
             return
         before_props = dict(self.obj.properties.values)
         # 类型切换只能重建「类型相关属性」；编辑器私有属性（分组 / 节点位置）
@@ -1513,6 +1529,12 @@ class TriggerInspector(QWidget):
                 bag.values.pop(WAVE_TABLE_TEXT_PROPERTY, None)
                 bag.values.pop(WAVE_TABLE_NEXT_PROPERTY, None)
             o.type_ = new_type
+            if new_type == game_decor.TEXT_TRIGGER_TYPE:
+                # 改成文字类型：统一 shape / 属性 / 渲染字段，画布立即按文字显示。
+                game_decor.apply_text_object(o)
+            elif old_effective == game_decor.TEXT_TRIGGER_TYPE:
+                # 从文字类型切走：恢复普通矩形，避免画布仍按文字对象画。
+                game_decor.clear_text_object(o)
             if new_type == ATTACK_POINT_TYPE:
                 # 进攻点是游戏按固定名字识别的对象，选这个类型必须把名字
                 # 改成 attack_point，否则游戏不认（type 写回时也是空的）。

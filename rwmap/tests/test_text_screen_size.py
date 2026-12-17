@@ -115,6 +115,42 @@ class TextScreenSizeTest(unittest.TestCase):
                           and c.blue() < 90)(img.pixelColor(x, y)))
         self.assertGreater(outside, 20, "正文应能溢出文字框继续显示")
 
+    def test_short_frame_keeps_text_horizontal(self):
+        """框比文字短时仍横排，不因自动换行把每个字折成竖排。"""
+        obj = MapObject(object_id=3, shape="text", x=0, y=0,
+                        width=20, height=60, text="你好你好",
+                        text_style={"fontfamily": "sans-serif", "pixelsize": "24",
+                                    "color": "#000000", "halign": "left",
+                                    "valign": "top", "wrap": "1"})
+        img = QImage(400, 160, QImage.Format_ARGB32)
+        img.fill(Qt.white)
+        p = QPainter(img)
+        oli.draw_text_object(p, obj, QRectF(0, 0, 20, 60), QTransform())
+        p.end()
+        b = _dark_bbox(img)
+        self.assertIsNotNone(b)
+        w, h = b[2] - b[0], b[3] - b[1]
+        self.assertGreater(w, h * 2,
+                           f"短框内文字应横排溢出，实际 bbox {w}x{h}")
+
+    def test_manual_newline_still_works(self):
+        """去掉自动折行后，文本里的手动换行 \n 仍应生效。"""
+        def height_of(text):
+            obj = MapObject(object_id=4, shape="text", x=0, y=0,
+                            width=200, height=60, text=text,
+                            text_style={"fontfamily": "sans-serif",
+                                        "pixelsize": "24", "color": "#000000",
+                                        "halign": "left", "valign": "top",
+                                        "wrap": "0"})
+            img = QImage(400, 160, QImage.Format_ARGB32)
+            img.fill(Qt.white)
+            p = QPainter(img)
+            oli.draw_text_object(p, obj, QRectF(0, 0, 200, 60), QTransform())
+            p.end()
+            b = _dark_bbox(img)
+            return b[3] - b[1] if b else 0
+        self.assertGreater(height_of("AB\nCD"), height_of("AB") * 1.5)
+
     def test_font_size_from_style(self):
         self.assertEqual(oli.text_font("sans-serif", 24, True, False,
                                        False, False).pixelSize(), 24)
