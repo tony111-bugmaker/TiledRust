@@ -35,6 +35,7 @@
 - 同步 `rwmap/`、`config/`、`docs/`、`examples/` 到发布目录；
 - 自动把本机路径替换成占位符（`<游戏目录1.15>` → `<游戏目录1.15>`、`<用户目录>` → `<用户目录>`、`<Tiled目录>` → `<Tiled目录>`、`<项目目录>` → `<项目目录>`），避免泄露隐私；
 - 保留发布目录专属文件：`README.md`、`README-开发日志.md`、`.gitignore`、`LICENSE`（不会被覆盖）；
+- 跳过运行时联机数据 `config/collab_sync/`（加入房间后解包的地图/图集副本）与 `config/collab_identity.json`（本机联机身份），二者不进仓库；
 - 删除已废弃的 `rwmap/widgets/units_dock.py`；
 - 按字节读写，原样保留 LF 换行符，避免 git 显示整文件改动。
 

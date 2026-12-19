@@ -1577,6 +1577,7 @@ class GraphView(QGraphicsView):
             dock._dragging_key = None
             self._stop_auto_scroll()
             dock._schedule_sync()
+            dock.layoutChanged.emit()
         if (self._link_src is not None and self._link_tmp is not None
                 and event.button() == Qt.LeftButton):
             src_item = self._link_src["item"]
@@ -1930,6 +1931,7 @@ class TriggerGraphDock(QDockWidget):
     objectSelected = Signal(object)          # 单击节点 → 高亮地图上的对象
     objectsSelected = Signal(object)         # 单击整合体 → 高亮它代表的全部对象
     objectActivateRequested = Signal(object)  # 双击节点 → 地图定位
+    layoutChanged = Signal()                  # 节点拖动结束：联机时据此同步位置
 
     def __init__(self, parent=None):
         super().__init__("触发器节点图", parent)
@@ -2841,6 +2843,8 @@ class TriggerGraphDock(QDockWidget):
         for edge in self.edge_items:
             edge.rebuild()
         self.fit_view()
+        # 自动布局 / 撤销重做都走这里；联机时据此把新布局写进对象属性同步。
+        self.layoutChanged.emit()
 
     def auto_layout(self):
         """只对当前分组页做布局：组内左上角为 (0, 0)，别的组不碰。

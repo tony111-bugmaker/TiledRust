@@ -5,6 +5,8 @@ import inspect
 
 from PySide6.QtGui import QUndoCommand
 
+from ..net.tile_sink import notify_tile_change
+
 
 class DrawCommand(QUndoCommand):
     """格数据绘制命令：一次拖拽 = 一条命令（cell diff）。
@@ -41,7 +43,9 @@ class DrawCommand(QUndoCommand):
 
     def _apply(self, value_index: int):
         for index, old, new in self.changes:
-            self.layer.cells[index] = (old, new)[value_index]
+            value = (old, new)[value_index]
+            self.layer.cells[index] = value
+            notify_tile_change(self.layer, index, value)
         self.layer.dirty = True
         self.doc.dirty = True
         if self._accepts_cells:

@@ -6,6 +6,7 @@ from pathlib import Path
 from PySide6.QtGui import QUndoStack
 
 from ..commands.draw_command import DrawCommand
+from ..net.tile_sink import notify_tile_change
 from ..document.layer import TileLayer
 from ..io.tmx_reader import read_document
 from ..rw.version import active_profile, load_profile, set_active_profile
@@ -112,6 +113,7 @@ class AppState:
         stroke["changes"][index] = (old, new)
         stroke["last_gid"] = new
         layer.cells[index] = new
+        notify_tile_change(layer, index, new)
         layer.dirty = True
         self.doc.dirty = True
         b = stroke["bounds"]
@@ -232,6 +234,7 @@ class AppState:
                 continue
             changes[index] = (old, value)
             layer.cells[index] = value
+            notify_tile_change(layer, index, value)
             layer.dirty = True
             self.doc.dirty = True
             if col < bounds[0]:

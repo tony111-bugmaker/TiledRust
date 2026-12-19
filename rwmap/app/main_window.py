@@ -1,6 +1,8 @@
 """主窗口：装配菜单、工具栏、画布、Dock、状态栏与编辑闭环。"""
 from __future__ import annotations
 
+import base64
+import json
 import os
 from pathlib import Path
 
@@ -26,6 +28,7 @@ from ..commands.object_command import ObjectCommand, restore, snapshot
 from ..document.gid import GID_MASK, split_gid
 from ..document.layer import ObjectLayer, TileLayer
 from ..document.map_object import SHAPE_LABELS, MapObject, object_uid
+from ..document.properties import PropertyBag
 from ..document.tileset_document import TilesetDocument
 from ..io.template_reader import read_template_object
 from ..widgets.copy_group_dialog import ask_copy_group_name
@@ -289,6 +292,29 @@ class MainWindow(LocalServiceActionsMixin, QMainWindow):
         if self._local_service.config.get("enabled", True):
             # 延迟到事件循环起来后再监听，避免构造期阻塞；端口占用会写 last_error。
             QTimer.singleShot(0, self._start_local_service)
+        # 协作（联机）：host/client 与信号桥在 GUI 线程构造；对话框延迟创建。
+        self._room_host = None
+        self._room_client = None
+        self._room_dialog = None
+        self._room_members: dict[int, str] = {}
+        self._room_ops: list[str] = []
+        # 实时瓦片同步：100ms 对比当前格与基线，增量广播；接收端更新基线避免回声。
+        self._tile_sync_timer = QTimer(self)
+        self._tile_sync_timer.setInterval(30)
+        # 全量兜底扫描（分块哈希）很贵，单独低频跑；主动上报负责即时同步。
+        self._tile_fallback_timer = QTimer(self)
+        self._tile_fallback_timer.setInterval(2000)
+        self._tile_sync_timer.timeout.connect(self._poll_local_tile_changes)
+        # 基线：doc key -> layer key -> {块号: 8字节哈希}（不再是全量 cells 副本）
+        self._tile_sync_baseline: dict[str, dict[str, dict[int, bytes]]] = {}
+        self._tile_sync_doc_key: str = ""
+        self._tile_sync_applying: bool = False
+        self._obj_sync_applying: bool = False
+        self._docs_sync_applying: bool = False
+        self._docs_full_pending: dict | None = None
+        # 主动上报的待发变化格：id(layer) -> {index: new_gid}
+        self._tile_pending: dict[int, dict[int, int]] = {}
+        self._doc_struct_baseline: str = ""
         # 统一收口「空白右键菜单」：所有滚动类控件的 viewport 默认策略是
         # DefaultContextMenu，右键拖动结束会弹一个空白小菜单（一闪而过）。
         # 这里在装配完成后一次性关掉，新增面板/视图无需各自记得处理。
@@ -552,6 +578,18 @@ class MainWindow(LocalServiceActionsMixin, QMainWindow):
             "以独立窗口打开 Triggers 对象层的只读节点图（矩形 / 点 / 线等全部对象）")
         self.act_trigger_graph.triggered.connect(self._toggle_trigger_graph)
 
+        # 协作：创建 / 加入房间，当前房间仅在进房间后启用。
+        self.act_create_room = QAction("创建房间", self)
+        self.act_create_room.setToolTip("创建一个联机房间，供他人加入")
+        self.act_create_room.triggered.connect(self._create_room)
+        self.act_join_room = QAction("加入房间", self)
+        self.act_join_room.setToolTip("加入他人的联机房间")
+        self.act_join_room.triggered.connect(self._join_room)
+        self.act_current_room = QAction("当前房间", self)
+        self.act_current_room.setToolTip("查看当前房间状态、成员与操作日志")
+        self.act_current_room.setEnabled(False)  # 未进房间时灰色、点击无反应
+        self.act_current_room.triggered.connect(self._show_current_room)
+
         file_menu = self.menuBar().addMenu("文件")
         # Tiled 式「新建」置顶子菜单：点开先选新建地图 / 新建瓦片图集。
         new_menu = file_menu.addMenu("新建")
@@ -613,6 +651,14 @@ class MainWindow(LocalServiceActionsMixin, QMainWindow):
         settings_menu.addAction(self.act_save_panels)
         settings_menu.addSeparator()
         settings_menu.addAction(self.act_trigger_graph)
+
+        # 协作菜单位于「设置」右侧；当前房间项默认禁用，进房间后再启用。
+        collab_menu = self.menuBar().addMenu("协作")
+        collab_menu.addAction(self.act_create_room)
+        collab_menu.addAction(self.act_join_room)
+        collab_menu.addSeparator()
+        collab_menu.addAction(self.act_current_room)
+        self._collab_menu = collab_menu
 
     def _build_toolbar(self):
         # 原「主工具栏」在移除版本下拉后没有任何按钮，只剩一行空白占位，已整体
@@ -866,6 +912,8 @@ class MainWindow(LocalServiceActionsMixin, QMainWindow):
     def _build_status(self):
         self.status_profile = QLabel(self.state.profile.version_id)
         self.status_zoom = QLabel("100%")
+        self.status_collab = QLabel("未联机")
+        self.status_collab.setStyleSheet("color:#888;")
         # 地图加载进度条：常态隐藏，打开大地图时显示，避免窗口假死无反馈。
         self.load_progress = QProgressBar(self.statusBar())
         self.load_progress.setRange(0, 100)
@@ -890,7 +938,12 @@ class MainWindow(LocalServiceActionsMixin, QMainWindow):
         self.statusBar().addPermanentWidget(self.load_progress)
         self.statusBar().addPermanentWidget(self.status_profile)
         self.statusBar().addPermanentWidget(self.status_zoom)
+        self.statusBar().addPermanentWidget(self.status_collab)
         self.statusBar().showMessage("就绪")
+
+    def _set_collab_status(self, text: str, color: str = "#888") -> None:
+        self.status_collab.setText(text)
+        self.status_collab.setStyleSheet(f"color:{color};")
 
     def _connect_signals(self):
         # 异步地图加载信号（worker emit → queued 回 GUI 线程）
@@ -955,6 +1008,7 @@ class MainWindow(LocalServiceActionsMixin, QMainWindow):
         self.trigger_graph_dock.objectsSelected.connect(self._on_objects_selected)
         self.trigger_graph_dock.objectActivateRequested.connect(self._focus_object_on_map)
         self.trigger_graph_dock.visibilityChanged.connect(self._on_graph_visibility)
+        self.trigger_graph_dock.layoutChanged.connect(self._on_graph_layout_changed)
 
     # ---------------- 文档 ----------------
     def _open_sample(self):
@@ -1107,10 +1161,910 @@ class MainWindow(LocalServiceActionsMixin, QMainWindow):
         from ..app.local_service import save_service_config
         save_service_config(cfg)
 
+    # ---------------- 协作 / 联机 ----------------
+    def _create_room(self):
+        from ..net.room import RoomHost
+        from ..widgets.collab_dialogs import CreateRoomDialog, CurrentRoomDialog
+        dlg = CreateRoomDialog(self)
+        if dlg.exec() != QDialog.Accepted:
+            return
+        v = dlg.values()
+        host = RoomHost(self, host_name=v["name"])
+        # 不要在 GUI 线程打包全部文档：大地图要写临时 TMX + base64 资源，
+        # 会让「创建房间」卡住。留空由加入请求在房间工作线程现取。
+        host.docs_payload = {}
+        # 开房后仍可能打开 / 关闭地图；加入时现取快照，避免同步到空列表。
+        host.docs_provider = self._collect_open_docs
+        ok, msg = host.start(v["port"], v["password"], v["max_players"])
+        if not ok:
+            QMessageBox.warning(self, "创建房间失败", msg)
+            return
+        self._room_host = host
+        self._room_client = None
+        self._room_members.clear()
+        self._room_members[0] = f"{v['name']}（房主·我）"
+        self._room_ops.clear()
+        # 信号桥：worker 线程 emit → GUI 线程槽
+        s = host.signals
+        s.member_joined.connect(self._on_room_member_joined,
+                                Qt.ConnectionType.QueuedConnection)
+        s.member_left.connect(self._on_room_member_left,
+                              Qt.ConnectionType.QueuedConnection)
+        s.op.connect(self._on_room_op, Qt.ConnectionType.QueuedConnection)
+        s.tile_ops.connect(self._on_remote_tile_ops,
+                           Qt.ConnectionType.QueuedConnection)
+        s.obj_ops.connect(self._on_remote_obj_ops,
+                          Qt.ConnectionType.QueuedConnection)
+        s.docs_full.connect(self._on_remote_docs_full,
+                            Qt.ConnectionType.QueuedConnection)
+        self._tile_sync_reset_baseline()
+        from ..net.tile_sink import set_tile_sink
+        set_tile_sink(self._on_tile_write)
+        self._rebuild_tile_baseline()
+        self._tile_sync_timer.start()
+        self._tile_fallback_timer.start()
+        self.act_current_room.setEnabled(True)
+        self._set_collab_status(f"房间已开 :{v['port']}  1 人", "#2c7")
+        self.statusBar().showMessage(f"协作：房间已创建，端口 {v['port']}")
+        # 关掉创建窗，打开当前房间窗
+        self._room_dialog = CurrentRoomDialog(self)
+        self._refresh_room_dialog()
+        self._room_dialog.btn_leave.clicked.connect(self._leave_room)
+        self._room_dialog.show()
+
+    def _join_room(self):
+        from ..net.room import RoomClient
+        from ..widgets.collab_dialogs import JoinRoomDialog, CurrentRoomDialog
+        if self._room_client is not None and self._room_client.is_connected:
+            QMessageBox.information(self, "已联机", "请先断开当前房间再加入新房间。")
+            return
+        dlg = JoinRoomDialog(self)
+        if dlg.exec() != QDialog.Accepted:
+            return
+        v = dlg.values()
+        if not v["address"]:
+            QMessageBox.warning(self, "加入房间", "请输入房间地址")
+            return
+        dlg.set_status("正在连接…")
+        client = RoomClient(self)
+        ok, msg = client.connect_sync(v["address"], v["port"], v["password"],
+                                      v["name"], timeout=5.0)
+        if not ok:
+            client.disconnect()
+            QMessageBox.warning(self, "加入失败", msg)
+            return
+        self._room_client = client
+        self._room_host = None
+        room = client.info.get("room") or {}
+        client._port = room.get("port", v["port"])
+        client._password = room.get("password", v["password"])
+        client._capacity = room.get("max_players", "—")
+        self._room_members.clear()
+        # welcome 带 cid=0 的房主 + 当前全部成员；玩家端一次还原完整名单。
+        my_cid = int(client.info.get("cid", 0))
+        for m in client.info.get("members", []):
+            cid = int(m.get("cid", 0))
+            label = m.get("name", "?")
+            if cid == 0:
+                label += "（房主）"
+            if cid == my_cid:
+                label += "（我）"
+            self._room_members[cid] = label
+        if my_cid not in self._room_members:
+            self._room_members[my_cid] = f"{v['name']}（我）"
+        if 0 not in self._room_members:
+            self._room_members[0] = "房主（房主）"
+        self._room_ops.clear()
+        s = client.signals
+        s.member_joined.connect(self._on_room_member_joined,
+                                Qt.ConnectionType.QueuedConnection)
+        s.member_left.connect(self._on_room_member_left,
+                              Qt.ConnectionType.QueuedConnection)
+        s.op.connect(self._on_room_op, Qt.ConnectionType.QueuedConnection)
+        s.tile_ops.connect(self._on_remote_tile_ops,
+                           Qt.ConnectionType.QueuedConnection)
+        s.obj_ops.connect(self._on_remote_obj_ops,
+                          Qt.ConnectionType.QueuedConnection)
+        s.docs_full.connect(self._on_remote_docs_full,
+                            Qt.ConnectionType.QueuedConnection)
+        s.kicked.connect(self._on_room_kicked, Qt.ConnectionType.QueuedConnection)
+        s.disconnected.connect(self._on_room_disconnected,
+                               Qt.ConnectionType.QueuedConnection)
+        s.notice.connect(lambda t: self.statusBar().showMessage(f"协作：{t}"))
+        self._tile_sync_reset_baseline()
+        from ..net.tile_sink import set_tile_sink
+        set_tile_sink(self._on_tile_write)
+        self._rebuild_tile_baseline()
+        self._tile_sync_timer.start()
+        self._tile_fallback_timer.start()
+        self.act_current_room.setEnabled(True)
+        self._set_collab_status(f"已加入房间  {len(self._room_members)} 人", "#2c7")
+        self.statusBar().showMessage(f"协作：{msg}")
+        # 加入后同步房主当前打开的文档：先问是否保存本机作品，再替换为房主的。
+        self._sync_docs_from_host(client)
+        self._room_dialog = CurrentRoomDialog(self)
+        self._refresh_room_dialog()
+        self._room_dialog.btn_leave.clicked.connect(self._leave_room)
+        self._room_dialog.show()
+
+    def _sync_docs_from_host(self, client):
+        """向房主请求其打开的文档；按用户选择保存/丢弃本机作品后替换。"""
+        payload = client.request_docs(timeout=20.0)
+        docs = (payload or {}).get("docs", []) or []
+        if not docs:
+            self.statusBar().showMessage("协作：房主未提供文档，保留本机地图")
+            return
+        # 明确三个动作：「取消」= 丢弃本机改动后继续同步（用户语义），
+        # 只有「取消同步」才中止并保留本机地图。
+        box = QMessageBox(self)
+        box.setWindowTitle("加入房间")
+        box.setText(
+            "是否保存当前所有作品？\n\n"
+            "保存并替换：先把你当前打开的地图 / 图集写盘，再显示房主的地图；\n"
+            "取消（不保存）：丢弃本机未保存的修改，直接显示房主的地图；\n"
+            "取消同步：保留本机地图，不加入房主的文档。")
+        b_save = box.addButton("保存并替换", QMessageBox.AcceptRole)
+        b_discard = box.addButton("取消（不保存）", QMessageBox.DestructiveRole)
+        b_abort = box.addButton("取消同步", QMessageBox.RejectRole)
+        box.setDefaultButton(b_save)
+        box.exec()
+        clicked = box.clickedButton()
+        if clicked is b_abort:
+            self.statusBar().showMessage("协作：已取消文档同步，保留本机地图")
+            return
+        if clicked is b_save:
+            self._save_all_open_docs()
+        msg = self._apply_room_docs(payload)
+        self.statusBar().showMessage(f"协作：{msg}")
+
+    def _save_all_open_docs(self) -> None:
+        """保存当前所有打开的文档（地图 / 图集），忽略只读与无路径项。"""
+        saved = 0
+        for ctx in self._contexts:
+            if getattr(ctx, "kind", "map") == "tileset" and ctx.tileset_doc is not None:
+                td = ctx.tileset_doc
+                if td.dirty and not getattr(td, "image_path", None):
+                    continue
+                try:
+                    td.save()
+                    saved += 1
+                except Exception:
+                    pass
+                continue
+            doc = getattr(ctx, "doc", None)
+            if doc is None or not getattr(doc, "path", None):
+                continue
+            if not getattr(self.state, "profile", None) or \
+                    not self.state.profile.write_enabled:
+                continue
+            try:
+                doc.save()
+                saved += 1
+            except Exception:
+                pass
+        self.statusBar().showMessage(f"协作：已保存本机 {saved} 个文档")
+
+    def _show_current_room(self):
+        if self._room_dialog is None or not self._room_dialog.isVisible():
+            from ..widgets.collab_dialogs import CurrentRoomDialog
+            self._room_dialog = CurrentRoomDialog(self)
+            self._refresh_room_dialog()
+            self._room_dialog.btn_leave.clicked.connect(self._leave_room)
+        self._room_dialog.show()
+        self._room_dialog.raise_()
+        self._room_dialog.activateWindow()
+
+    def _leave_room(self):
+        if self._room_host is not None:
+            self._room_host.stop()
+            self._room_host = None
+        if self._room_client is not None:
+            self._room_client.disconnect()
+            self._room_client = None
+        self._room_members.clear()
+        self._room_ops.clear()
+        from ..net.tile_sink import remove_tile_sink
+        remove_tile_sink(self._on_tile_write)
+        self._tile_sync_timer.stop()
+        self._tile_sync_timer.setInterval(30)
+        self._tile_fallback_timer.stop()
+        self._tile_sync_reset_baseline()
+        self.act_current_room.setEnabled(False)
+        self._set_collab_status("未联机", "#888")
+        self.statusBar().showMessage("协作：已离开房间")
+        if self._room_dialog is not None:
+            self._room_dialog.close()
+            self._room_dialog = None
+
+    def _collect_open_docs(self) -> dict:
+        """收集房主当前打开的全部文档（主文件 + 实际解析到的资源），base64 打包。
+
+        只在创建房间时调用一次；文件按「相对文档目录」的路径存放，加入者解包后
+        保持相同相对结构，原有 external tsx / image 引用即可继续解析。
+        """
+        from ..utils.paths import as_path
+        docs = []
+        seen_files: set[str] = set()
+
+        def add_file(files: dict, root: Path, path: Path, forced_name: str | None = None):
+            try:
+                p = as_path(path)
+                if not p.is_file():
+                    return
+                if forced_name:
+                    rel = forced_name
+                else:
+                    try:
+                        rel = p.relative_to(root).as_posix()
+                    except ValueError:
+                        rel = p.name      # 目录外资源平铺到根，避免路径穿越
+                if rel in files or rel in seen_files:
+                    return
+                files[rel] = base64.b64encode(p.read_bytes()).decode("ascii")
+            except Exception:
+                pass
+
+        for ctx in self._contexts:
+            kind = getattr(ctx, "kind", "map")
+            if kind == "tileset" and ctx.tileset_doc is not None:
+                td = ctx.tileset_doc
+                try:
+                    root = as_path(td.path).parent
+                except Exception:
+                    continue
+                files: dict[str, str] = {}
+                main = as_path(td.path).name
+                # 写内存快照到同目录临时 .tsx，保证图集里改过的瓦片属性也同步。
+                if not td.dirty:
+                    # 没改过就直接读磁盘，省掉写临时 .tsx 的开销。
+                    add_file(files, root, td.path, main)
+                else:
+                    tmp = as_path(td.path).with_name(
+                        f"__collab_sync_{os.getpid()}_{id(td)}.tsx")
+                    orig_path, orig_dirty = td.path, td.dirty
+                    try:
+                        td.save(tmp)
+                        data = tmp.read_bytes()
+                        files[main] = base64.b64encode(data).decode("ascii")
+                    except Exception:
+                        add_file(files, root, td.path, main)
+                    finally:
+                        td.path, td.dirty = orig_path, orig_dirty
+                        try:
+                            tmp.unlink(missing_ok=True)
+                        except Exception:
+                            pass
+                if td.image_path is not None:
+                    add_file(files, root, td.image_path)
+                if files:
+                    docs.append({"kind": "tileset", "main": main, "files": files})
+                continue
+            doc = getattr(ctx, "doc", None)
+            if doc is None:
+                continue
+            try:
+                root = as_path(doc.path).parent
+            except Exception:
+                continue
+            files = {}
+            main = as_path(doc.path).name
+            # 关键：打包内存中的文档，而不是磁盘旧文件（新增图层、改属性等
+            # 未保存操作也要同步）。临时文件写在原目录，保持资源相对路径不变。
+            from ..io.tmx_writer import write_document
+            if not doc.dirty:
+                # 未修改：磁盘文件就是最新内容，直接读，省一次完整序列化。
+                add_file(files, root, doc.path, main)
+            else:
+                tmp = as_path(doc.path).with_name(
+                    f"__collab_sync_{os.getpid()}_{id(doc)}.tmx")
+                orig_path, orig_dirty = doc.path, doc.dirty
+                try:
+                    write_document(doc, tmp)
+                    data = tmp.read_bytes()
+                    files[main] = base64.b64encode(data).decode("ascii")
+                except Exception:
+                    add_file(files, root, doc.path, main)
+                finally:
+                    # write_document 会把 path 改成目标文件并清 dirty；打包是只读观察，
+                    # 必须还原，否则用户文档路径会漂到临时文件、标题也跟着变。
+                    doc.path, doc.dirty = orig_path, orig_dirty
+                    try:
+                        tmp.unlink(missing_ok=True)
+                    except Exception:
+                        pass
+            resolver = getattr(doc, "resolver", None)
+            hits = getattr(resolver, "hits", {}) if resolver is not None else {}
+            for resolved in hits.values():
+                add_file(files, root, as_path(resolved))
+            # 图集图片 / 对象层图片对象也一并带上
+            for ts in getattr(doc, "tilesets", []) or []:
+                if ts.image_source:
+                    add_file(files, root, as_path(ts.image_source))
+                if ts.source_path is not None:
+                    add_file(files, root, ts.source_path)
+            for layer in getattr(doc, "layers", []) or []:
+                for obj in getattr(layer, "objects", []) or []:
+                    src = getattr(obj, "image_source", "")
+                    if src:
+                        add_file(files, root, as_path(src))
+            if files:
+                docs.append({"kind": "map", "main": main, "files": files})
+        return {"docs": docs}
+
+    def _apply_room_docs(self, payload: dict) -> str:
+        """把对方发来的文档写到本地同步目录，清空当前文档后逐个打开。"""
+        from ..utils.paths import as_path, CONFIG_DIR
+        from ..io.tsx_reader import read_tsx
+        docs = (payload or {}).get("docs", []) or []
+        if not docs:
+            return "对方没有打开任何文档"
+        self._docs_sync_applying = True
+        try:
+            import shutil
+            sync_root = CONFIG_DIR / "collab_sync"
+            sync_root.mkdir(parents=True, exist_ok=True)
+            # 清空上次同步的残留：只删本程序自己管理的 doc_* 子目录。
+            for old in sync_root.glob("doc_*"):
+                if old.is_dir():
+                    try:
+                        shutil.rmtree(old)
+                    except Exception:
+                        pass
+            opened: list[tuple[str, Path]] = []
+            for i, d in enumerate(docs):
+                sub = sync_root / f"doc_{i}"
+                sub.mkdir(parents=True, exist_ok=True)
+                for rel, b64 in (d.get("files") or {}).items():
+                    rel = str(rel).replace("\\", "/")
+                    if rel.startswith("/") or ".." in rel.split("/"):
+                        continue
+                    target = sub / rel
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    try:
+                        target.write_bytes(base64.b64decode(b64))
+                    except Exception:
+                        pass
+                main = sub / str(d.get("main", ""))
+                if main.is_file():
+                    opened.append((str(d.get("kind") or "map"), main))
+            if not opened:
+                return "文档解包失败，未找到可打开的主文件"
+
+            self._load_controller.cancel_all()
+            self._load_pending_token = 0
+            self._load_ctx = None
+            first = AppState()
+            self._contexts = [first]
+            self._active_index = 0
+            self.state = first
+            self._own_file = True
+            self._displayed_ctx_id = None
+            self._tile_sync_reset_baseline()
+            self._rebuild_tabs()
+
+            from PySide6.QtWidgets import QApplication
+            for idx, (kind, path) in enumerate(opened):
+                ctx = first if idx == 0 else AppState()
+                if idx > 0:
+                    self._contexts.append(ctx)
+                if kind == "tileset":
+                    try:
+                        ts = read_tsx(path, 1)
+                        image = getattr(ts, "image_source", None)
+                        image_path = (path.parent / image) if image and \
+                            not Path(image).is_absolute() else image
+                        tdoc = TilesetDocument(
+                            path=path, tileset=ts, image_path=image_path,
+                            profile=ctx.profile, dirty=False)
+                        ctx.kind = "tileset"
+                        ctx.tileset_doc = tdoc
+                        self._displayed_ctx_id = None
+                        self._attach_context(ctx)
+                    except Exception:
+                        continue
+                    continue
+                # 地图：走现有异步解析，串行等待，避免并发加载互相踩踏。
+                self._load_ctx = ctx
+                self._load_pending_path = path
+                self.load_progress.setValue(0)
+                self.load_progress.show()
+                token = self._load_controller.begin(path, ctx.profile)
+                self._load_pending_token = token
+                while self._load_pending_token:
+                    QApplication.processEvents()
+                    __import__("time").sleep(0.01)
+            return f"已同步 {len(opened)} 个文档"
+        finally:
+            self._docs_sync_applying = False
+            self._load_pending_token = 0
+            self.load_progress.hide()
+            # 文档换过一轮，重建哈希基线，避免兜底首次运行吞掉真实改动。
+            if self.state is not None and self.state.doc is not None:
+                self._rebuild_tile_baseline()
+
+    def _on_room_member_joined(self, m: dict):
+        self._room_members[int(m.get("cid", 0))] = m.get("name", "?")
+        self._rebuild_tile_baseline()      # 成员加入后重建房主侧哈希基线
+        self._set_collab_status(f"联机中 · {len(self._room_members)} 人", "#2c7")
+        self._refresh_room_dialog()
+
+    def _on_room_member_left(self, m: dict):
+        self._room_members.pop(int(m.get("cid", 0)), None)
+        self._set_collab_status(f"联机中 · {len(self._room_members)} 人", "#2c7")
+        self._refresh_room_dialog()
+
+    def _on_room_op(self, o: dict):
+        self._room_ops.append(f"#{o.get('id')} {o.get('name')}: {o.get('text')}")
+        self._refresh_room_dialog()
+
+    # ---- 实时瓦片同步 ----
+    def _tile_sync_reset_baseline(self):
+        self._tile_sync_baseline.clear()
+        self._tile_pending.clear()
+        self._tile_sync_doc_key = ""
+        self._doc_struct_baseline = ""
+
+    def _rebuild_tile_baseline(self):
+        """当前文档的哈希基线重建（每块 8 字节，大图也只几 MB）。"""
+        if self.state is None or self.state.doc is None:
+            return
+        self._tile_sync_baseline[self.state.doc.path.name] = {
+            f"{i}|{l.name}": self._tile_block_hashes(l.cells)
+            for i, l in enumerate(self.state.doc.layers)
+            if isinstance(l, TileLayer)
+        }
+
+    @staticmethod
+    def _tile_block_hashes(cells: list, block: int = 1024) -> dict[int, bytes]:
+        """把整层格子压成每块 8 字节哈希：4 亿格从 3.2GB 降到约 6MB。
+
+        用 array('I').tobytes() 走 C 级序列化，blake2b 也是 C 级；
+        整层哈希只需遍历块数（40 万次），不再保存全量副本。
+        """
+        from array import array
+        import hashlib
+        out: dict[int, bytes] = {}
+        for start in range(0, len(cells), block):
+            chunk = array("I", cells[start:start + block])
+            out[start // block] = hashlib.blake2b(
+                chunk.tobytes(), digest_size=8).digest()
+        return out
+
+    def _on_tile_write(self, layer, index: int, new_gid: int) -> None:
+        """绘制写入格子时直接记下变化，同步时优先发这些，跳过全量比对。"""
+        if self._room_host is None and self._room_client is None:
+            return
+        if self._tile_sync_applying:
+            return
+        # 多窗口测试时多个 sink 并存，只收自己文档的层，避免互相污染。
+        if not any(getattr(c, "doc", None) is not None
+                   and any(l is layer for l in c.doc.layers)
+                   for c in self._contexts):
+            return
+        self._tile_pending.setdefault(id(layer), {})[int(index)] = int(new_gid)
+
+    def _doc_struct_signature(self) -> str:
+        """文档结构签名：覆盖图层增删/属性、地图尺寸、图集、文档集合。
+
+        故意不含格子和对象内容（高频改动走增量通道），也不含绝对路径
+        （两端解包目录不同，路径进签名会导致无限互推）。
+        """
+        from ..utils.paths import as_path
+        parts = []
+        for ctx in self._contexts:
+            kind = getattr(ctx, "kind", "map")
+            if kind == "tileset" and ctx.tileset_doc is not None:
+                td = ctx.tileset_doc
+                try:
+                    name = as_path(td.path).name
+                except Exception:
+                    name = ""
+                ts = td.tileset
+                parts.append(["ts", name,
+                              getattr(ts, "name", "") if ts else "",
+                              len(getattr(ts, "tiles", {}) or {}) if ts else 0,
+                              as_path(td.image_path).name if td.image_path else ""])
+                continue
+            doc = getattr(ctx, "doc", None)
+            if doc is None or not getattr(doc, "path", None):
+                continue
+            layers = []
+            for l in doc.layers:
+                layers.append([l.name, l.kind, bool(l.visible), bool(l.locked),
+                               float(getattr(l, "opacity", 1.0)),
+                               int(getattr(l, "width", 0)),
+                               int(getattr(l, "height", 0))])
+            tilesets = []
+            for ts in doc.tilesets:
+                tilesets.append([ts.name, ts.firstgid, ts.tilecount,
+                                 str(ts.source or ""),
+                                 str(ts.image_source or "")])
+            parts.append([
+                "map", doc.path.name,
+                int(doc.width), int(doc.height), int(doc.tile_w), int(doc.tile_h),
+                doc.orientation, doc.renderorder, len(doc.tilesets), tilesets,
+                sorted((str(k), str(v)) for k, v in doc.properties.values.items()),
+                layers,
+            ])
+        return json.dumps(parts, ensure_ascii=False, sort_keys=True)
+
+    @staticmethod
+    def _obj_to_dict(obj: MapObject) -> dict:
+        """对象 → 可 JSON 化快照（xml_element 不传，接收端按 id 继承）。"""
+        return {
+            "object_id": obj.object_id, "name": obj.name, "type_": obj.type_,
+            "gid": obj.gid, "x": obj.x, "y": obj.y,
+            "width": obj.width, "height": obj.height, "rotation": obj.rotation,
+            "visible": obj.visible,
+            "properties": {
+                "values": dict(obj.properties.values),
+                "types": dict(obj.properties.types),
+                "text_props": sorted(obj.properties.text_props),
+            },
+            "shape": obj.shape,
+            "points": [list(p) for p in obj.points],
+            "text": obj.text, "text_style": dict(obj.text_style),
+            "image_source": obj.image_source,
+            "image_flip_h": obj.image_flip_h,
+            "image_flip_v": obj.image_flip_v,
+            "template": obj.template,
+        }
+
+    @staticmethod
+    def _obj_from_dict(d: dict, old_by_id: dict) -> MapObject:
+        obj = MapObject()
+        for key in ("object_id", "name", "type_", "gid", "x", "y", "width",
+                    "height", "rotation", "visible", "shape", "text",
+                    "image_source", "image_flip_h", "image_flip_v", "template"):
+            if key in d:
+                setattr(obj, key, d[key])
+        bag = PropertyBag()
+        props = d.get("properties") or {}
+        bag.values = dict(props.get("values") or {})
+        bag.types = dict(props.get("types") or {})
+        bag.text_props = set(props.get("text_props") or [])
+        obj.properties = bag
+        obj.points = [tuple(p) for p in (d.get("points") or [])]
+        obj.text_style = dict(d.get("text_style") or {})
+        old = old_by_id.get(obj.object_id)
+        if old is not None:
+            obj.xml_element = old.xml_element
+        return obj
+
+    def _poll_doc_structure_if_changed(self):
+        """文档结构变化（含停在图集标签时）→ 全量推一次。"""
+        if (self._tile_sync_applying or self._obj_sync_applying
+                or self._docs_sync_applying):
+            return
+        if self._room_host is None and self._room_client is None:
+            return
+        struct_sig = self._doc_struct_signature()
+        if self._doc_struct_baseline and struct_sig != self._doc_struct_baseline:
+            full = self._collect_open_docs()
+            struct_sig = self._doc_struct_signature()  # 写出会规范化顺序/属性
+            if self._room_host is not None:
+                self._room_host.broadcast_docs_full(full)
+                self._room_ops.append("本机：同步文档结构（全量文档）")
+            else:
+                self._room_client.send_docs_full(full)
+            self._doc_struct_baseline = struct_sig
+            self._refresh_room_dialog()
+        elif not self._doc_struct_baseline:
+            self._doc_struct_baseline = struct_sig
+
+    def _poll_local_tile_changes(self):
+        """对比当前文档的瓦片/对象层与基线，把增量发给房间另一端。"""
+        self._poll_doc_structure_if_changed()
+        if (self._tile_sync_applying or self._obj_sync_applying
+                or self._docs_sync_applying):
+            return
+        if self._room_host is None and self._room_client is None:
+            return
+        state = self.state
+        doc = getattr(state, "doc", None) if state is not None else None
+        if doc is None or not getattr(doc, "path", None):
+            return
+        key = doc.path.name
+        if key != self._tile_sync_doc_key:
+            self._tile_sync_doc_key = key
+            self._tile_sync_baseline.clear()
+        base_by_layer = self._tile_sync_baseline.setdefault(key, {})
+
+        # 主动上报已即时同步；轮询只兜底，大图降频省 CPU。
+        total_cells = sum(len(l.cells) for l in doc.layers
+                          if isinstance(l, TileLayer))
+        interval = 30 if total_cells <= 100_000 else (
+            60 if total_cells <= 400_000 else 150)
+        if self._tile_sync_timer.interval() != interval:
+            self._tile_sync_timer.setInterval(interval)
+
+        BLOCK = 1024                      # 32x32 一块，分块定位差异
+        for idx, layer in enumerate(doc.layers):
+            if not isinstance(layer, TileLayer):
+                continue
+            layer_key = f"{idx}|{layer.name}"
+            cells = layer.cells
+
+            # 主路径：主动上报的变化格直接发，完全跳过全量比对。
+            pending = self._tile_pending.pop(id(layer), None)
+            if pending:
+                changes = [[i, g] for i, g in pending.items()]
+                # 只更新受影响块的哈希，不重算整层。
+                hashes = base_by_layer.get(layer_key)
+                if hashes is not None:
+                    from array import array
+                    import hashlib
+                    touched = {i // BLOCK for i, _g in changes}
+                    for b in touched:
+                        start = b * BLOCK
+                        chunk = array("I", cells[start:start + BLOCK])
+                        hashes[b] = hashlib.blake2b(
+                            chunk.tobytes(), digest_size=8).digest()
+                if self._room_host is not None:
+                    self._room_host.broadcast_tile_ops(key, layer_key, changes)
+                    self._room_ops.append(
+                        f"本机：同步 {len(changes)} 格（{layer.name}）")
+                else:
+                    self._room_client.send_tile_ops(key, layer_key, changes)
+                continue
+
+            # 兜底扫描移到低频 _tile_fallback_scan，这里不逐块重算哈希。
+
+        # 对象层：对象数量少，整层快照比对，变化就广播。
+        for idx, layer in enumerate(doc.layers):
+            if not isinstance(layer, ObjectLayer):
+                continue
+            layer_key = f"obj:{idx}|{layer.name}"
+            payload = [self._obj_to_dict(o) for o in layer.objects]
+            sig = json.dumps(payload, ensure_ascii=False, sort_keys=True)
+            base = base_by_layer.get(layer_key)
+            if base is None:
+                base_by_layer[layer_key] = sig
+                continue
+            if sig == base:
+                continue
+            base_by_layer[layer_key] = sig
+            if self._room_host is not None:
+                self._room_host.broadcast_obj_ops(key, layer_key, payload)
+                self._room_ops.append(f"本机：同步对象层（{layer.name}）")
+            else:
+                self._room_client.send_obj_ops(key, layer_key, payload)
+
+        self._refresh_room_dialog()
+
+    def _tile_fallback_scan(self):
+        """低频兜底：检测绕过 sink 的格子改动。主动上报已覆盖正常编辑路径。"""
+        if (self._tile_sync_applying or self._obj_sync_applying
+                or self._docs_sync_applying):
+            return
+        if self._room_host is None and self._room_client is None:
+            return
+        state = self.state
+        doc = getattr(state, "doc", None) if state is not None else None
+        if doc is None or not getattr(doc, "path", None):
+            return
+        key = doc.path.name
+        base_by_layer = self._tile_sync_baseline.setdefault(key, {})
+        BLOCK = 1024
+        for idx, layer in enumerate(doc.layers):
+            if not isinstance(layer, TileLayer):
+                continue
+            layer_key = f"{idx}|{layer.name}"
+            cells = layer.cells
+            if self._tile_pending.get(id(layer)):
+                continue                  # 有待发变化，等主路径处理
+            hashes = base_by_layer.get(layer_key)
+            if hashes is None:
+                base_by_layer[layer_key] = self._tile_block_hashes(cells, BLOCK)
+                continue
+            cur = self._tile_block_hashes(cells, BLOCK)
+            if cur.keys() != hashes.keys():
+                base_by_layer[layer_key] = cur
+                continue
+            changed = [b for b in cur if cur[b] != hashes[b]]
+            base_by_layer[layer_key] = cur
+            if not changed:
+                continue
+            changes = []
+            for b in changed:
+                start = b * BLOCK
+                end = min(start + BLOCK, len(cells))
+                changes.extend([i, cells[i]] for i in range(start, end))
+            if self._room_host is not None:
+                self._room_host.broadcast_tile_ops(key, layer_key, changes)
+            else:
+                self._room_client.send_tile_ops(key, layer_key, changes)
+
+    def _on_remote_docs_full(self, msg: dict):
+        """另一端文档结构变化：解包并整体替换本机文档。
+
+        加载中不能重入；但也不能直接丢弃——否则对方在这期间关/开地图时，
+        本机就会残留旧地图。只保留最新一条，加载完再补做。
+        """
+        if self._docs_sync_applying:
+            self._docs_full_pending = msg
+            return
+        result = self._apply_room_docs({"docs": msg.get("docs") or []})
+        who = str(msg.get("from") or "成员")
+        self._room_ops.append(f"{who}：同步文档结构（{result}）")
+        self._refresh_room_dialog()
+        self._drain_pending_docs_full()
+
+    def _drain_pending_docs_full(self):
+        pending = self._docs_full_pending
+        self._docs_full_pending = None
+        if pending is not None:
+            self._on_remote_docs_full(pending)
+
+    def _on_remote_tile_ops(self, msg: dict):
+        """应用另一端发来的瓦片增量：写格子 + 入撤销栈 + 更新基线（不回声）。"""
+        if self._tile_sync_applying:
+            return
+        key = str(msg.get("doc") or "")
+        layer_key = str(msg.get("layer") or "")
+        raw = msg.get("changes") or []
+        if not key or not layer_key or not raw:
+            return
+        ctx = None
+        for c in self._contexts:
+            d = getattr(c, "doc", None)
+            if d is not None and getattr(d, "path", None) and d.path.name == key:
+                ctx, doc = c, d
+                break
+        else:
+            return
+        # layer_key 形如 "3|Ground"：优先按序号，兼容旧版按名字。
+        layer = None
+        if "|" in layer_key:
+            idx_s, name = layer_key.split("|", 1)
+            try:
+                idx = int(idx_s)
+                if 0 <= idx < len(doc.layers) and doc.layers[idx].name == name:
+                    layer = doc.layers[idx]
+            except ValueError:
+                pass
+        if layer is None:
+            layer = next((l for l in doc.layers if l.name == layer_key), None)
+        if not isinstance(layer, TileLayer):
+            return
+
+        self._tile_sync_applying = True
+        try:
+            diffs = []
+            for item in raw:
+                try:
+                    idx, new = int(item[0]), int(item[1]) & 0xFFFFFFFF
+                except Exception:
+                    continue
+                if not (0 <= idx < len(layer.cells)):
+                    continue
+                old = layer.cells[idx]
+                if old == new:
+                    continue
+                diffs.append((idx, old, new))
+                layer.cells[idx] = new
+            if not diffs:
+                return
+            layer.dirty = True
+            doc.dirty = True
+            cells = [(i % layer.width, i // layer.width) for i, _o, _n in diffs]
+            self._refresh_layer(layer, cells)
+            base_by_layer = self._tile_sync_baseline.setdefault(key, {})
+            base_by_layer[layer_key] = self._tile_block_hashes(layer.cells)
+            self._tile_sync_doc_key = key
+
+            # 远端改动不入本机撤销栈：本机 Ctrl+Z 只回退自己的操作。
+            who = str(msg.get("from") or "成员")
+            self._room_ops.append(f"{who}：实时同步 {len(diffs)} 格（{layer.name}）")
+            self._refresh_room_dialog()
+            self._update_title()
+        finally:
+            self._tile_sync_applying = False
+
+    def _on_remote_obj_ops(self, msg: dict):
+        """应用对方对象层快照：按 id 继承 xml_element 后入撤销栈。"""
+        if self._obj_sync_applying:
+            return
+        key = str(msg.get("doc") or "")
+        layer_key = str(msg.get("layer") or "")
+        raw = msg.get("objects")
+        if not key or not layer_key or raw is None:
+            return
+        ctx = None
+        for c in self._contexts:
+            d = getattr(c, "doc", None)
+            if d is not None and getattr(d, "path", None) and d.path.name == key:
+                ctx, doc = c, d
+                break
+        else:
+            return
+        plain_key = layer_key[4:] if layer_key.startswith("obj:") else layer_key
+        layer = None
+        if "|" in plain_key:
+            idx_s, name = plain_key.split("|", 1)
+            try:
+                idx = int(idx_s)
+                if 0 <= idx < len(doc.layers) and doc.layers[idx].name == name:
+                    layer = doc.layers[idx]
+            except ValueError:
+                pass
+        if layer is None:
+            layer = next((l for l in doc.layers if l.name == plain_key), None)
+        if not isinstance(layer, ObjectLayer):
+            return
+
+        self._obj_sync_applying = True
+        try:
+            before = snapshot(layer)
+            old_by_id = {o.object_id: o for o in layer.objects}
+            after = [self._obj_from_dict(d, old_by_id) for d in raw]
+            cur = json.dumps([self._obj_to_dict(o) for o in after],
+                             ensure_ascii=False, sort_keys=True)
+            base_by_layer = self._tile_sync_baseline.setdefault(key, {})
+            base_by_layer[layer_key] = cur
+            self._tile_sync_doc_key = key
+            if [self._obj_to_dict(o) for o in before] == \
+                    [self._obj_to_dict(o) for o in after]:
+                return
+            # 节点图位置只在保存时写进对象属性，缓存里仍是旧坐标；
+            # 收到远端属性后清缓存，让 refresh 从新属性重建布局。
+            dock = getattr(self, "trigger_graph_dock", None)
+            if dock is not None and dock.doc is doc:
+                dock._pos_cache.clear()
+                dock._manual_pos.clear()
+            # 远端改动不入本机撤销栈：本机 Ctrl+Z 只回退自己的操作。
+            restore(layer, after)
+            doc.dirty = True
+            self._refresh_objects()
+            self._room_ops.append(
+                f"{msg.get('from') or '成员'}：实时同步对象层（{layer.name}）")
+            self._refresh_room_dialog()
+        finally:
+            self._obj_sync_applying = False
+
+    def _on_room_kicked(self, msg: str):
+        QMessageBox.information(self, "协作", msg)
+        self._leave_room()
+
+    def _on_room_disconnected(self, msg: str):
+        if self._room_client is None:
+            return
+        QMessageBox.information(self, "协作", msg)
+        self._leave_room()
+
+    def _refresh_room_dialog(self):
+        dlg = self._room_dialog
+        if dlg is None:
+            return
+        if self._room_host is not None:
+            snap = self._room_host.snapshot()
+            role, port, pwd = "房主", snap["port"], snap["password"]
+            cap = snap["max_players"]
+        elif self._room_client is not None:
+            info = self._room_client.info
+            role = "房主" if info.get("host") else "成员"
+            port = getattr(self._room_client, "_port", 0)
+            pwd = getattr(self._room_client, "_password", "")
+            cap = getattr(self._room_client, "_capacity", "—")
+        else:
+            return
+        dlg.set_status(f"● 已连接 · {role}", "#2c7")
+        dlg.set_info([f"身份：{role}", f"端口：{port}",
+                      f"房间密码：{pwd or '（无）'}", f"人数上限：{cap}"])
+        dlg.set_members([f"{cid}: {name}" for cid, name in
+                         sorted(self._room_members.items())])
+        dlg.set_log(self._room_ops)
+
     def closeEvent(self, event):
-        # 关窗口时先停本地控制服务（HTTP 线程），避免残留端口占用。
+        # 关窗口时先停本地控制服务和联机房间，避免残留端口占用。
         if getattr(self, "_local_service", None) is not None:
             self._local_service.stop()
+        if getattr(self, "_room_host", None) is not None:
+            self._room_host.stop()
+        if getattr(self, "_room_client", None) is not None:
+            self._room_client.disconnect()
+        from ..net.tile_sink import remove_tile_sink
+        remove_tile_sink(self._on_tile_write)
         # 关窗口时作写在途加载：worker 回传的结果会被 is_current 判为陈旧丢弃，
         # 避免信号落到已销毁的 widget 上。随后正常关闭。
         self._load_controller.cancel_all()
@@ -1342,6 +2296,9 @@ class MainWindow(LocalServiceActionsMixin, QMainWindow):
         self._update_active_tab_title()
         self._update_title()
         self._schedule_minimap_refresh()
+        # 编辑一入撤销栈就立即同步，不用等 30ms 轮询；远端改动不入栈，不会回声。
+        if self._room_host is not None or self._room_client is not None:
+            QTimer.singleShot(0, self._poll_local_tile_changes)
 
     # ---------------- 图集文档（制作图集） ----------------
     def _new_tileset(self):
@@ -1459,6 +2416,14 @@ class MainWindow(LocalServiceActionsMixin, QMainWindow):
             dock.write_positions_to_properties()
         except Exception:  # noqa: BLE001 - 位置记录失败不该阻断地图保存
             pass
+
+    def _on_graph_layout_changed(self):
+        """联机时节点拖动结束立即把布局写进对象属性，让对象层快照能同步。"""
+        if self._room_host is None and self._room_client is None:
+            return
+        self._flush_graph_positions()
+        if self.state is not None and self.state.doc is not None:
+            self.state.doc.dirty = True
 
     def _warn_unknown_units(self, doc):
         """保存前提示刷兵列表里游戏不存在的单位名（不阻断保存）。

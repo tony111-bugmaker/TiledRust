@@ -1242,3 +1242,31 @@ firstgid 避让、内存还原、移动/删除/缩放重投影、多图 gid 不�
 **约定**：以后每次同步到 GitHub 开源版时，同步更新这两个 README（`README.md` /
 `README-开发日志.md`），把当轮改动与接入说明写进去，避免发布版文档落后于源码。
 
+## 第四十四轮（2026-12-19）：v1.1.0 — 多人联机协作
+
+菜单新增「协作」：创建房间 / 加入房间 / 当前房间。房主开 TCP 监听（`0.0.0.0:端口`），成员直连；房主集中定序并广播，所有连入者一律是成员，`cid=0` 固定代表房主。
+
+**连接与身份**
+- `rwmap/net/room.py`：新增 `RoomHost` / `RoomClient`，协议为 TCP + JSON Lines（`hello/welcome/join/op/tile_ops/obj_ops/docs_full/docs_request/docs`）。
+- `normalize_address()` 处理 URL、带方括号的 IPv6、地址内端口、全角字符、零宽字符；裸 IPv6 只留合法字符，拒绝中文/空格，避免 idna 崩溃。创建房间对话框列出本机地址并支持一键复制纯 IP，过滤 `fe80::` 与回环地址。
+- `config/collab_identity.json` 首次联机生成 `pub` / `fp`，重连不变；同名自动改成 `(1)`、`(2)`；同一 `pub` 在别处重连会踢掉旧连接且不占名额。该文件、`config/collab_sync/` 均不进开源版与安装包。
+
+**文档同步**
+- 加入时 `docs_request` 由房主**现取**当前打开的地图/图集（内存快照，未保存改动也带上），base64 打包主文件与实际引用的 tsx/图片，写到成员 `config/collab_sync/doc_N/` 后逐个打开，相对路径保持不变，外部引用仍能解析。
+- 加入前弹三选项：保存并替换 / 取消（不保存）/ 取消同步（保留本机地图）。解包前清空自己管理的 `doc_*`，避免旧文档残留。
+- 文档结构签名（图层、尺寸、图集、属性、文档集合，不含格子/对象/绝对路径）变化时广播 `docs_full` 全量替换；加载中收到的 `docs_full` 暂存为 `_docs_full_pending`，加载完补做，避免丢事件。
+
+**实时同步**
+- 格子写入点（`rwmap/app/app_state.py`、`rwmap/commands/draw_command.py`）直接调 `notify_tile_change()`；房间注册表 `rwmap/net/tile_sink.py` 零依赖、未联机时无额外开销。编辑事件驱动立即同步，30ms 轮询兜底，大图按格数自适应降频（60/150ms）。
+- 兜底扫描改为每 1024 格一块的 blake2b 哈希（8 字节/块），2 秒一次；`_tile_pending` 主路径跳过全量比对。20000² 地图同步基线外推约 46MB（地图 `cells` 本体仍约 3.2GB，未改核心结构）。
+- 对象层发整层快照，按 `object_id` 继承原 XML 元素后恢复；节点图拖动结束、自动布局、撤销重做都会 emit `layoutChanged` 并把坐标写入对象属性 `rwmap_node_pos`，因此节点布局能随对象层同步。
+- 连接 socket 开启 `TCP_NODELAY`（监听与 accept 两端都设），消除 Nagle + 延迟确认导致的小包 RTT 翻倍。本机实测编辑同步中位数约 8–11ms。
+
+**撤销隔离**
+- 远端瓦片/对象改动直接写文档并重建哈希基线，不进本机 `QUndoStack`；本机 Ctrl+Z 只撤自己的操作，不会把成员的操作一起撤掉。
+
+**验证与限制**
+- 快速冒烟 158 例通过；`联机测试/self_test.py` 15/15 通过（本地测试程序，不入开源版）。
+- 协议是明文 TCP + JSON，房间密码只做简单校验，无 TLS、无中继、无冲突合并（同格后到覆盖）。仅建议可信网络/VPN 使用；公网需全局 IPv6 或端口映射并放行防火墙。
+- 文档：`docs/多人联机协作.md`；同步脚本排除 `collab_sync` 与 `collab_identity.json`，避免运行时数据和身份被推上仓库。
+
